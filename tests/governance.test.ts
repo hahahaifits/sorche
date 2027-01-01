@@ -46,11 +46,76 @@ const flowPath = join(projectRoot, 'workspace/flows/flow.json');
 const rawProgress = readFileSync(progressPath, 'utf8');
 const rawFlow = readFileSync(flowPath, 'utf8');
 
+
+const SAMPLE_PROGRESS_MD = [
+  "# PROGRESS: project-sorche",
+  "",
+  "Legenda: `=ACT` aktif (hanya satu) \u00b7 `=DONE` selesai \u00b7 `=TODO` belum \u00b7 `=BLK` gerbang tertunda",
+  "",
+  "## Ringkasan",
+  "",
+  "- Bagian aktif: `Bagian 2: Governance Layer (v1.6) =ACT`",
+  "- Diperbarui: 2027-01-01",
+  "- Terblokir: tidak ada",
+  "- Gerbang tertunda (`=BLK`): tidak ada",
+  "",
+  "## Resume Pointer (disinkronkan mesin)",
+  "",
+  "- Run: `\u2014` | Mode eksekusi: sequential | Worktree: `main` | Commit: working tree",
+  "- Gate terakhir: `PASS (exit 0)` \u2014 `bun test` + `bun run typecheck` (retry: 0/2)",
+  "- Active cluster: `\u2014` (belum ada registry)",
+  "- Active error refs: `\u2014`",
+  "- Extension queue terkait: `\u2014`",
+  "- Next atomic action: Step 2 \u2014 implementasi `apps/server/src/probe.ts` dan `apps/server/src/governance/governance-loader.ts` (resolver scope AGENTS global/node/none + preflight 0 token) lalu jalankan preflight.",
+  "- Read budget (minimal): `workspace/governance/docs/PROGRESS.md` (Ringkasan + `=ACT`), `workspace/flows/flow.json`, `package.json`, `apps/server/src/governance/governance-loader.ts`, `apps/server/src/probe.ts` (target Step 2).",
+  "",
+  "## Keputusan terkunci (taktis)",
+  "",
+  "- Runtime proyek: **Bun** \u2014 gate default `bun test`, SQLite via `bun:sqlite`, hashing via `node:crypto`; tidak memakai `npm test`.",
+  "- Mirror knowledge errors dari **repo root**: `workspace/knowledge/errors/apps/server/src/governance/governance-loader/<hash>.json` (tanpa prefix `/src` tambahan).",
+  "- Lookup error playbook menyertakan fallback **SQLite FTS5** ter-scope seluruh repo, difilter `error_type` / `gate_cmd`, untuk error yang berasal dari modul lain.",
+  "- Aturan stale: `fail_after_reuse_count >= knowledge_limits.max_fail_after_reuse` \u2192 status `'stale'`.",
+  "- Semua path governance tetap di `workspace/governance/` dan dibaca dari `workspace/flows/flow.json` (tidak pernah hardcoded).",
+  "- `ROADMAP.md` tidak pernah masuk konteks AI rutin (`inject_into_ai_context: false`).",
+  "- `tests/**` terkunci bagi peran `executor`; peran `tester` pemilik perubahan test.",
+  "- v1.7: bootstrap gate `=BLK` sampai signoff user; `layout_mode` mendukung `default_v1.7` (`.sorche/`) dan `custom_layout` (`workspace/` dogfooding, path dari `flow.json`); `bwrap` hanya membungkus shell worker (bukan `opencode serve`); `docs/PROGRESS.md` RO di shell dan ditulis host dari output terstruktur; mirror error tetap repo-root; `docs.validate_ref_links_in_gate` false sampai `docs/INDEX.md` ada.",
+  "",
+  "## Temuan",
+  "",
+  "- `opencode --help` di environment ini menunjuk binary desktop/Rune tooling (bukan CLI server OpenCode); config global `~/.config/opencode/opencode.json` belum punya aturan permission proyek.",
+  "- Belum ada `workspace/knowledge/registries/*.json` maupun indeks FTS5 nyata; menunggu implementasi Step 2+.",
+  "",
+  "### Bagian 1: Scaffold Direktori & Kontrak v1.0\u2013v1.5 =DONE",
+  "- [x] Struktur `apps/web`, `apps/server`, `workspace`, `sorche.db`",
+  "- [x] Kontrak error playbook, registry rumpun, queue dispatcher (`apps/server/src/knowledge/`)",
+  "- [x] Step 1: Bun workspace (`package.json`, `tsconfig.json`, `tests/smoke.test.ts`), `.gitattributes`, gate `bun test`",
+  "- [x] Step 1: rekonsiliasi kontrak 6 stub + `flow.json` v1.6 + `PROGRESS.md` + `workspace/knowledge/README.md`",
+  "",
+  "### Bagian 2: Governance Layer (v1.6) =ACT",
+  "- [x] Direktori `governance/` (server, web), artifak `workspace/governance/`",
+  "- [x] Konfigurasi `flow.json` blok `router` dan `governance`",
+  "- [ ] Step 2: implementasi `apps/server/src/probe.ts` + `governance-loader.ts` (resolver scope AGENTS + preflight 0 token)",
+  "- [ ] Implementasi `progress-sync.ts` (Resume Pointer, `=ACT`/`=DONE`/`=BLK`, arsip)",
+  "- [ ] Implementasi `roadmap-digest.ts` (\u00a711 append-only ROADMAP.md)",
+  "- [x] Kontrak v1.7: `bootstrap/bootstrapper.ts` + `bootstrap/doc-ref-validator.ts`; patch governance-loader/roadmap-digest/progress-sync/error-playbook",
+  "",
+  "### Bagian 3: Implementasi Knowledge Layer (v1.5) =TODO",
+  "- [ ] `error-playbook.ts`: normalisasi signature, mirror repo root, `_refs.json`, stale `>=`",
+  "- [ ] `symbol-registry.ts`: tree-sitter, cluster mapper, split guard",
+  "- [ ] `queue-dispatcher.ts`: dispatch dalam rumpun vs lintas gate",
+  "- [ ] Indeks FTS5 di `sorche.db`",
+  "",
+  "### Bagian 4: Core Engine & Frontend =TODO",
+  "- [ ] `engine/` (router, gate, runner, handoff), `adapters/opencode-adapter.ts`",
+  "- [x] Kontrak v1.7: `sandbox/path-policy.ts`, `sandbox/shell-sandbox.ts`, `engine/error-report.ts`, `engine/fallback-router.ts`",
+  "- [ ] `api/` HTTP + WebSocket",
+  "- [ ] UI `canvas/`, `inspector/`, `telemetry/`, `knowledge/`, `governance/`",
+].join('\n');
+
 const governanceFixtureFiles = [
   'workspace/governance/AGENTS.md',
   'workspace/governance/nodes/executor.AGENTS.md',
   'workspace/governance/nodes/tester.AGENTS.md',
-  'workspace/governance/docs/PROGRESS.md',
   'workspace/governance/ROADMAP.md',
 ];
 
@@ -71,6 +136,10 @@ function makeTempProject(
       join(root, relativePath),
     );
   }
+  writeFileSync(
+    join(root, 'workspace/governance/docs/PROGRESS.md'),
+    SAMPLE_PROGRESS_MD,
+  );
   if (mutateProject) mutateProject(root);
   return root;
 }
@@ -87,8 +156,22 @@ const sampleRow: DigestRow = {
 };
 
 describe('progress-sync', () => {
-  test('parses live PROGRESS.md and preserves raw blocks', () => {
+  test('parses live PROGRESS.md with structural invariants', () => {
     const { document } = parseProgress(rawProgress);
+    expect(document.title).toBe('PROGRESS: project-sorche');
+    expect(document.legend).toContain('Legenda:');
+    const validation = validateProgress(document);
+    expect(validation.ok).toBe(true);
+    expect(validation.activeCount).toBe(1);
+    expect(document.summary.activeSection).toBeTruthy();
+    expect(document.pointer.worktree.length).toBeGreaterThan(0);
+    expect(document.lockedDecisions.length).toBeGreaterThan(0);
+    expect(document.findings.length).toBeGreaterThan(0);
+    expect(document.sections.length).toBeGreaterThan(0);
+  });
+
+  test('parses frozen SAMPLE_PROGRESS_MD fixture with stable field assertions', () => {
+    const { document } = parseProgress(SAMPLE_PROGRESS_MD);
     expect(document.title).toBe('PROGRESS: project-sorche');
     expect(document.legend).toContain('Legenda:');
     expect(document.summary.activeSection).toBe(
@@ -124,43 +207,19 @@ describe('progress-sync', () => {
     expect(validation).toEqual({ ok: true, errors: [], activeCount: 1 });
   });
 
-  test('decodes sentinels and FAIL gate lines', () => {
-    const markdown = [
-      '# PROGRESS: temp',
-      '',
-      'Legenda: test',
-      '',
-      '## Ringkasan',
-      '',
-      '- Bagian aktif: `Bagian 1: X =ACT`',
-      '- Diperbarui: 2027-01-02',
-      '- Terblokir: tidak ada',
-      '- Gerbang tertunda (`=BLK`): —',
-      '',
-      '## Resume Pointer (disinkronkan mesin)',
-      '',
-      '- Run: `tidak ada` | Mode eksekusi: sequential | Worktree: `main` | Commit: `—`',
-      '- Gate terakhir: FAIL (exit 7) -- bun test (retry: 2/3)',
-      '- Active cluster: —',
-      '- Active error refs: —',
-      '- Extension queue terkait: tidak ada',
-      '- Next atomic action: do the thing',
-      '- Read budget (minimal): `a.ts`',
-      '',
-      '## Keputusan terkunci (taktis)',
-      '',
-      '| A | B |',
-      '|---|---|',
-      '| x | y |',
-      '',
-      '## Temuan',
-      '',
-      '- finding',
-      '',
-      '### Bagian 1: X =ACT',
-      '- [ ] one',
-      '',
-    ].join('\n');
+  test('decodes sentinels and FAIL gate lines from SAMPLE_PROGRESS_MD', () => {
+    const markdown = SAMPLE_PROGRESS_MD
+      .replace(
+        /^- Run: .*$/m,
+        '- Run: `tidak ada` | Mode eksekusi: sequential | Worktree: `main` | Commit: `—`',
+      )
+      .replace(
+        /^- Gate terakhir: .*$/m,
+        '- Gate terakhir: FAIL (exit 7) -- bun test (retry: 2/3)',
+      )
+      .replace(/^- Active cluster: .*$/m, '- Active cluster: —')
+      .replace(/^- Next atomic action: .*$/m, '- Next atomic action: do the thing')
+      .replace(/^- Read budget \(minimal\): .*$/m, '- Read budget (minimal): `a.ts`');
     const { document } = parseProgress(markdown);
     expect(document.pointer.runId).toBeUndefined();
     expect(document.pointer.lastCommit).toBe('');
@@ -177,7 +236,8 @@ describe('progress-sync', () => {
     expect(document.pointer.activeErrorRefs).toEqual([]);
     expect(document.pointer.extensionQueueIds).toEqual([]);
     expect(document.pointer.readBudget).toEqual(['a.ts']);
-    expect(document.lockedDecisions).toContain('| x | y |');
+    expect(document.lockedDecisions).toContain('Runtime proyek: **Bun**');
+    expect(document.findings).toContain('opencode --help');
 
     const sentinelMarkdown = markdown.replace(
       'FAIL (exit 7) -- bun test (retry: 2/3)',
@@ -193,8 +253,8 @@ describe('progress-sync', () => {
   });
 
   test('writeResumePointer rewrites only the pointer block', () => {
-    const original = parseProgress(rawProgress).document;
-    const updated = writeResumePointer(rawProgress, {
+    const original = parseProgress(SAMPLE_PROGRESS_MD).document;
+    const updated = writeResumePointer(SAMPLE_PROGRESS_MD, {
       runId: 'run-042',
       activeErrorRefs: ['workspace/knowledge/errors/a.json'],
       extensionQueueIds: ['req-004'],
@@ -232,7 +292,7 @@ describe('progress-sync', () => {
 
   test('setSectionStatus normalizes Bagian prefix and transitions cleanly', () => {
     const demoted = setSectionStatus(
-      rawProgress,
+      SAMPLE_PROGRESS_MD,
       '2: Governance Layer (v1.6)',
       '=DONE',
     );
@@ -255,7 +315,7 @@ describe('progress-sync', () => {
     ).toHaveLength(1);
 
     const doubleActive = setSectionStatus(
-      rawProgress,
+      SAMPLE_PROGRESS_MD,
       'Bagian 3: Implementasi Knowledge Layer (v1.5)',
       '=ACT',
     );
@@ -266,12 +326,12 @@ describe('progress-sync', () => {
     expect(doubleValidation.activeCount).toBe(2);
 
     expect(() =>
-      setSectionStatus(rawProgress, '9: Missing Section', '=DONE'),
+      setSectionStatus(SAMPLE_PROGRESS_MD, '9: Missing Section', '=DONE'),
     ).toThrow();
   });
 
   test('validateProgress rejects zero/two =ACT and bad retry counts', () => {
-    const zero = rawProgress.replace(
+    const zero = SAMPLE_PROGRESS_MD.replace(
       '### Bagian 2: Governance Layer (v1.6) =ACT',
       '### Bagian 2: Governance Layer (v1.6) =TODO',
     );
@@ -280,7 +340,7 @@ describe('progress-sync', () => {
     expect(zeroValidation.activeCount).toBe(0);
     expect(zeroValidation.errors.join(' ')).toContain('=ACT');
 
-    const two = rawProgress.replace(
+    const two = SAMPLE_PROGRESS_MD.replace(
       '### Bagian 3: Implementasi Knowledge Layer (v1.5) =TODO',
       '### Bagian 3: Implementasi Knowledge Layer (v1.5) =ACT',
     );
@@ -288,7 +348,7 @@ describe('progress-sync', () => {
     expect(twoValidation.ok).toBe(false);
     expect(twoValidation.activeCount).toBe(2);
 
-    const badRetry = rawProgress.replace('(retry: 0/2)', '(retry: 3/2)');
+    const badRetry = SAMPLE_PROGRESS_MD.replace('(retry: 0/2)', '(retry: 3/2)');
     const retryValidation = validateProgress(
       parseProgress(badRetry).document,
     );
@@ -297,7 +357,7 @@ describe('progress-sync', () => {
   });
 
   test('archiveDoneDetails compresses only =DONE sections', () => {
-    const archived = archiveDoneDetails(rawProgress);
+    const archived = archiveDoneDetails(SAMPLE_PROGRESS_MD);
     expect(archived).not.toContain(
       'Step 1: rekonsiliasi kontrak 6 stub',
     );
@@ -328,8 +388,8 @@ describe('progress-sync', () => {
     expect(noteArchived).toContain('- [ ] work');
   });
 
-  test('renderActiveContext returns only Ringkasan + active section', () => {
-    const context = renderActiveContext(rawProgress);
+  test('renderActiveContext returns only Ringkasan + active section for frozen fixture', () => {
+    const context = renderActiveContext(SAMPLE_PROGRESS_MD);
     expect(context).toContain('## Ringkasan');
     expect(context).toContain('### Bagian 2: Governance Layer (v1.6) =ACT');
     expect(context).toContain('Step 2: implementasi');
@@ -338,11 +398,20 @@ describe('progress-sync', () => {
     expect(context).not.toContain('### Bagian 3:');
     expect(context).not.toContain('### Bagian 4:');
 
-    const zero = rawProgress.replace(
+    const zero = SAMPLE_PROGRESS_MD.replace(
       '### Bagian 2: Governance Layer (v1.6) =ACT',
       '### Bagian 2: Governance Layer (v1.6) =TODO',
     );
     expect(() => renderActiveContext(zero)).toThrow();
+  });
+
+  test('renderActiveContext live PROGRESS.md includes Ringkasan + =ACT and excludes =DONE/=TODO', () => {
+    const context = renderActiveContext(rawProgress);
+    expect(context).toContain('## Ringkasan');
+    expect(context).toContain('=ACT');
+    expect(context).not.toContain('## Resume Pointer');
+    expect(context).not.toMatch(/### .* =DONE/);
+    expect(context).not.toMatch(/### .* =TODO/);
   });
 });
 
@@ -350,7 +419,7 @@ describe('governance-loader', () => {
   test('live preflight passes and never leaks ROADMAP content', async () => {
     const result = await runPreflight(projectRoot);
     expect(result.ok).toBe(true);
-    expect(result.issues.filter((issue) => issue.severity === 'error')).toEqual([]);
+    expect(result.issues).toEqual([]);
     expect(result.agentsByRole.executor).toContain('Delta Aturan Node: Executor');
     expect(result.agentsByRole.executor).toContain('AGENTS: Global Rules');
     expect(result.agentsByRole.router).toBe('');
@@ -760,11 +829,11 @@ describe('hardening regressions', () => {
       }
     };
 
-    const zeroActive = rawProgress.replace(
+    const zeroActive = SAMPLE_PROGRESS_MD.replace(
       '### Bagian 2: Governance Layer (v1.6) =ACT',
       '### Bagian 2: Governance Layer (v1.6) =TODO',
     );
-    const twoActive = rawProgress.replace(
+    const twoActive = SAMPLE_PROGRESS_MD.replace(
       '### Bagian 3: Implementasi Knowledge Layer (v1.5) =TODO',
       '### Bagian 3: Implementasi Knowledge Layer (v1.5) =ACT',
     );
@@ -798,16 +867,16 @@ describe('hardening regressions', () => {
   });
 
   test('projectBoardToProgress preserves non-board sections across 50 updates and rejects malformed markers', () => {
-    const lockedBlock = rawProgress.slice(
-      rawProgress.indexOf('## Keputusan terkunci'),
-      rawProgress.indexOf('## Temuan'),
+    const lockedBlock = SAMPLE_PROGRESS_MD.slice(
+      SAMPLE_PROGRESS_MD.indexOf('## Keputusan terkunci'),
+      SAMPLE_PROGRESS_MD.indexOf('## Temuan'),
     );
-    const findingsBlock = rawProgress.slice(
-      rawProgress.indexOf('## Temuan'),
-      rawProgress.indexOf('### Bagian 1:'),
+    const findingsBlock = SAMPLE_PROGRESS_MD.slice(
+      SAMPLE_PROGRESS_MD.indexOf('## Temuan'),
+      SAMPLE_PROGRESS_MD.indexOf('### Bagian 1:'),
     );
     const manualNote = '\nManual note: preserve | pipe and spaces.\n';
-    let document = `${rawProgress}${manualNote}`;
+    let document = `${SAMPLE_PROGRESS_MD}${manualNote}`;
     for (let index = 0; index < 50; index++) {
       document = projectBoardToProgress(document, [
         {
@@ -842,12 +911,15 @@ describe('hardening regressions', () => {
     ];
     expect(() =>
       projectBoardToProgress(
-        `${rawProgress}\n<!-- SORCHE:BOARD:START -->\n`,
+        `${SAMPLE_PROGRESS_MD}\n<!-- SORCHE:BOARD:START -->\n`,
         rows,
       ),
     ).toThrow();
     expect(() =>
-      projectBoardToProgress(`${rawProgress}\n<!-- SORCHE:BOARD:END -->\n`, rows),
+      projectBoardToProgress(
+        `${SAMPLE_PROGRESS_MD}\n<!-- SORCHE:BOARD:END -->\n`,
+        rows,
+      ),
     ).toThrow();
     expect(() =>
       projectBoardToProgress(
@@ -858,7 +930,7 @@ describe('hardening regressions', () => {
   });
 
   test('writeResumePointer preserves heading suffix and CRLF line endings', () => {
-    const crlf = rawProgress.replace(/\n/g, '\r\n');
+    const crlf = SAMPLE_PROGRESS_MD.replace(/\n/g, '\r\n');
     const updated = writeResumePointer(crlf, { runId: 'run-crlf' });
     expect(updated).toContain('## Resume Pointer (disinkronkan mesin)\r\n');
     expect(updated).toContain('Run: `run-crlf`');
