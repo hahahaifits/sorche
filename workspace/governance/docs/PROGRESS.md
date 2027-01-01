@@ -4,20 +4,20 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 
 ## Ringkasan
 
-- Bagian aktif: `Bagian 2: Governance Layer (v1.6) =ACT`
-- Diperbarui: 2027-01-01
+- Bagian aktif: `Bagian 4: Core Engine, Parallel Control Plane & Frontend =ACT`
+- Diperbarui: 2027-01-02
 - Terblokir: tidak ada
 - Gerbang tertunda (`=BLK`): tidak ada
 
 ## Resume Pointer (disinkronkan mesin)
 
-- Run: `—` | Mode eksekusi: sequential | Worktree: `main` | Commit: working tree
+- Run: `—` | Mode eksekusi: sequential | Worktree: `main` | Commit: 5ffef9c
 - Gate terakhir: `PASS (exit 0)` — `bun test` + `bun run typecheck` (retry: 0/2)
 - Active cluster: `—` (belum ada registry)
 - Active error refs: `—`
 - Extension queue terkait: `—`
-- Next atomic action: Step 2 — implementasi `apps/server/src/probe.ts` dan `apps/server/src/governance/governance-loader.ts` (resolver scope AGENTS global/node/none + preflight 0 token) lalu jalankan preflight.
-- Read budget (minimal): `workspace/governance/docs/PROGRESS.md` (Ringkasan + `=ACT`), `workspace/flows/flow.json`, `package.json`, `apps/server/src/governance/governance-loader.ts`, `apps/server/src/probe.ts` (target Step 2).
+- Next atomic action: Branch stage/4b-engine off main — implement bootstrapper.ts, sandbox/worktree.ts, engine/router.ts, engine/fallback-router.ts, engine/gate.ts, engine/handoff.ts, and telemetry writer (leaving opencode-adapter.ts wired behind an adapter interface until headless opencode serve CLI is resolved).
+- Read budget (minimal): `workspace/governance/docs/PROGRESS.md`, `workspace/flows/flow.json`, `apps/server/src/bootstrap/bootstrapper.ts`, `apps/server/src/engine/fallback-router.ts`, `apps/server/src/engine/error-report.ts`.
 
 ## Keputusan terkunci (taktis)
 
@@ -29,6 +29,9 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 - `ROADMAP.md` tidak pernah masuk konteks AI rutin (`inject_into_ai_context: false`).
 - `tests/**` terkunci bagi peran `executor`; peran `tester` pemilik perubahan test.
 - v1.7: bootstrap gate `=BLK` sampai signoff user; `layout_mode` mendukung `default_v1.7` (`.sorche/`) dan `custom_layout` (`workspace/` dogfooding, path dari `flow.json`); `bwrap` hanya membungkus shell worker (bukan `opencode serve`); `docs/PROGRESS.md` RO di shell dan ditulis host dari output terstruktur; mirror error tetap repo-root; `docs.validate_ref_links_in_gate` false sampai `docs/INDEX.md` ada.
+- v1.8 Hardened governance/parallel contract locked (`=WAIT` marker, `parallel.enabled: false` until deterministic parallel suite passes, surgical fenced board projection, symlink-safe `safe-path.ts`, SQLite WAL + `busy_timeout = 5000` + `synchronous = NORMAL`).
+- AST indexing uses `web-tree-sitter` + `tree-sitter-typescript` WASM on Bun 1.5.0; all knowledge JSON writes serialize via `knowledge/io-lock.ts` (`fsync` atomic rename).
+- OS shell isolation verified on `bwrap 0.11.1` (`--die-with-parent`, `--unshare-pid/ipc/net`, `--clearenv`, RO-over-RW lock precedence, `lstatSync` masks last).
 
 ## Temuan
 
@@ -41,22 +44,25 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 - [x] Step 1: Bun workspace (`package.json`, `tsconfig.json`, `tests/smoke.test.ts`), `.gitattributes`, gate `bun test`
 - [x] Step 1: rekonsiliasi kontrak 6 stub + `flow.json` v1.6 + `PROGRESS.md` + `workspace/knowledge/README.md`
 
-### Bagian 2: Governance Layer (v1.6) =ACT
+### Bagian 2: Governance Layer (v1.6) =DONE
 - [x] Direktori `governance/` (server, web), artifak `workspace/governance/`
 - [x] Konfigurasi `flow.json` blok `router` dan `governance`
-- [ ] Step 2: implementasi `apps/server/src/probe.ts` + `governance-loader.ts` (resolver scope AGENTS + preflight 0 token)
-- [ ] Implementasi `progress-sync.ts` (Resume Pointer, `=ACT`/`=DONE`/`=BLK`, arsip)
-- [ ] Implementasi `roadmap-digest.ts` (§11 append-only ROADMAP.md)
+- [x] Step 2: implementasi `apps/server/src/probe.ts` + `governance-loader.ts` (resolver scope AGENTS + preflight 0 token)
+- [x] Implementasi `progress-sync.ts` (Resume Pointer, `=ACT`/`=DONE`/`=BLK`, arsip)
+- [x] Implementasi `roadmap-digest.ts` (§11 append-only ROADMAP.md)
 - [x] Kontrak v1.7: `bootstrap/bootstrapper.ts` + `bootstrap/doc-ref-validator.ts`; patch governance-loader/roadmap-digest/progress-sync/error-playbook
+- [x] Implementasi `bootstrap/doc-ref-validator.ts` + `shared/safe-path.ts` (symlink-safe containment, fence-length/anchor/section validation, excludeFiles)
 
-### Bagian 3: Implementasi Knowledge Layer (v1.5) =TODO
-- [ ] `error-playbook.ts`: normalisasi signature, mirror repo root, `_refs.json`, stale `>=`
-- [ ] `symbol-registry.ts`: tree-sitter, cluster mapper, split guard
-- [ ] `queue-dispatcher.ts`: dispatch dalam rumpun vs lintas gate
-- [ ] Indeks FTS5 di `sorche.db`
+### Bagian 3: Implementasi Knowledge Layer (v1.5) =DONE
+- [x] `error-playbook.ts`: normalisasi signature, mirror repo root, `_refs.json`, stale `>=`
+- [x] `symbol-registry.ts`: tree-sitter, cluster mapper, split guard
+- [x] `queue-dispatcher.ts`: dispatch dalam rumpun vs lintas gate
+- [x] `fts-index.ts`: disposable SQLite FTS5 mirror (WAL, busy_timeout, readonly search)
+- [x] `io-lock.ts`: shared per-workspace FIFO lock + fsync atomic JSON writes
 
-### Bagian 4: Core Engine & Frontend =TODO
-- [ ] `engine/` (router, gate, runner, handoff), `adapters/opencode-adapter.ts`
+### Bagian 4: Core Engine, Parallel Control Plane & Frontend =ACT
 - [x] Kontrak v1.7: `sandbox/path-policy.ts`, `sandbox/shell-sandbox.ts`, `engine/error-report.ts`, `engine/fallback-router.ts`
-- [ ] `api/` HTTP + WebSocket
-- [ ] UI `canvas/`, `inspector/`, `telemetry/`, `knowledge/`, `governance/`
+- [x] Stage 4A: implementasi `sandbox/path-policy.ts`, `sandbox/shell-sandbox.ts`, `engine/error-report.ts` (bwrap driver, path policy, error report schema)
+- [ ] 4B: `bootstrapper.ts`, `worktree.ts`, `router.ts`, `fallback-router.ts`, `gate.ts`, `handoff.ts`, `telemetry/`
+- [ ] 4C: `scope-store.ts`, `scope-scheduler.ts`, `merge-queue.ts`, `rate-limiter.ts`, `runner.ts`, `adapters/opencode-adapter.ts`, `api/`
+- [ ] 5: `apps/web/` frontend (canvas, inspector, telemetry, knowledge, governance)
