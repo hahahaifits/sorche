@@ -1,0 +1,78 @@
+{
+  "version": "1.6",
+  "router": {
+    "mode": "full_loop",
+    "default_escalation_threshold": 2
+  },
+  "nodes": [
+    {
+      "id": "executor",
+      "role": "executor",
+      "pinned_model": null,
+      "escalation_model": null,
+      "max_retries": 2,
+      "allowed_paths": ["apps/**", "workspace/**"],
+      "denied_paths": ["tests/**"],
+      "skills": [],
+      "gate_cmd": "bun test",
+      "budget_soft_usd": 5
+    }
+  ],
+  "edges": [],
+  "module_groups": [],
+  "knowledge_limits": {
+    "max_registry_symbols": 30,
+    "max_registry_bytes": 12288,
+    "max_registry_lines": 300,
+    "max_error_matches_injected": 2,
+    "max_fail_after_reuse": 2
+  },
+  "extension_policy": {
+    "intra_cluster_compatible": "auto_branch",
+    "cross_gate_or_breaking": "human_queue"
+  },
+  "governance": {
+    "status_markers": {
+      "active": "=ACT",
+      "done": "=DONE",
+      "todo": "=TODO",
+      "blocked": "=BLK"
+    },
+    "agents": {
+      "default_scope": "global",
+      "global_path": "workspace/governance/AGENTS.md",
+      "node_overrides": {
+        "router": { "scope": "none" },
+        "executor": {
+          "scope": "node",
+          "path": "workspace/governance/nodes/executor.AGENTS.md"
+        },
+        "tester": {
+          "scope": "node",
+          "path": "workspace/governance/nodes/tester.AGENTS.md"
+        }
+      }
+    },
+    "progress": {
+      "enabled": true,
+      "path": "workspace/governance/docs/PROGRESS.md",
+      "enforce_single_active": true,
+      "auto_sync_pointer": true,
+      "archive_done_details": true
+    },
+    "roadmap": {
+      "enabled": true,
+      "path": "workspace/governance/ROADMAP.md",
+      "inject_into_ai_context": false,
+      "cache_drop_floor": 0.85,
+      "digest_triggers": [
+        "stage_transition",
+        "model_escalation",
+        "cross_gate_request",
+        "error_marked_stale",
+        "cache_drop_threshold",
+        "budget_breach"
+      ]
+    }
+  }
+}

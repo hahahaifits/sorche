@@ -1,1 +1,19 @@
-{\rtf1}
+# Dependencies & builds
+node_modules/
+dist/
+build/
+.vite/
+
+# Runtime data
+sorche.db
+sorche.db-shm
+sorche.db-wal
+workspace/runs/*
+!workspace/runs/.gitkeep
+workspace/worktrees/*
+!workspace/worktrees/.gitkeep
+
+# Logs & env
+*.log
+.env
+.env.*
