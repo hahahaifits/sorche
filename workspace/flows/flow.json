@@ -1,8 +1,29 @@
 {
-  "version": "1.7",
+  "version": "1.8",
   "router": {
     "mode": "full_loop",
     "default_escalation_threshold": 2
+  },
+  "parallel": {
+    "enabled": false,
+    "max_parallel_lanes": 2,
+    "max_concurrent_gates": 1,
+    "lane_start_stagger_ms": 250,
+    "state_dir": "workspace/state/scopes",
+    "integration_branch": "integration/run",
+    "integration_worktree": "workspace/worktrees/_integration",
+    "lease_heartbeat_ms": 5000,
+    "lease_stale_timeout_ms": 30000,
+    "auto_reclaim_clean_lease": true,
+    "merge_strategy": "rebase_merge",
+    "max_rebase_attempts": 3,
+    "detect_semantic_stale_base": true,
+    "detect_wfg_deadlock": true,
+    "global_serialized_paths": [],
+    "progress_projection_mode": "board_fence",
+    "wait_on_locked_origin": true,
+    "budget_per_lane_usd": 0.15,
+    "budget_total_run_usd": 0.4
   },
   "bootstrap": {
     "layout_mode": "custom_layout",
@@ -91,6 +112,7 @@
       "active": "=ACT",
       "done": "=DONE",
       "todo": "=TODO",
+      "wait": "=WAIT",
       "blocked": "=BLK"
     },
     "agents": {
