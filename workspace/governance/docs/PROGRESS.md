@@ -11,13 +11,13 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 
 ## Resume Pointer (disinkronkan mesin)
 
-- Run: `—` | Mode eksekusi: sequential | Worktree: `main` | Commit: 5ffef9c
+- Run: `—` | Mode eksekusi: sequential | Worktree: `main` | Commit: 9f92067
 - Gate terakhir: `PASS (exit 0)` — `bun test` + `bun run typecheck` (retry: 0/2)
 - Active cluster: `—` (belum ada registry)
 - Active error refs: `—`
 - Extension queue terkait: `—`
-- Next atomic action: Branch stage/4b-engine off main — implement bootstrapper.ts, sandbox/worktree.ts, engine/router.ts, engine/fallback-router.ts, engine/gate.ts, engine/handoff.ts, and telemetry writer (leaving opencode-adapter.ts wired behind an adapter interface until headless opencode serve CLI is resolved).
-- Read budget (minimal): `workspace/governance/docs/PROGRESS.md`, `workspace/flows/flow.json`, `apps/server/src/bootstrap/bootstrapper.ts`, `apps/server/src/engine/fallback-router.ts`, `apps/server/src/engine/error-report.ts`.
+- Next atomic action: Stage 4C — implement v1.8 parallel control plane (scope-store.ts, scope-scheduler.ts, merge-queue.ts) and runner/adapter/API (runner.ts, concrete worker adapter, api/server.ts) on branched lanes off main.
+- Read budget (minimal): `workspace/governance/docs/PROGRESS.md`, `workspace/flows/flow.json`, `apps/server/src/engine/router.ts`, `apps/server/src/engine/gate.ts`, `apps/server/src/adapters/worker-adapter.ts`, `apps/server/src/telemetry/event-ledger.ts`.
 
 ## Keputusan terkunci (taktis)
 
@@ -63,6 +63,6 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 ### Bagian 4: Core Engine, Parallel Control Plane & Frontend =ACT
 - [x] Kontrak v1.7: `sandbox/path-policy.ts`, `sandbox/shell-sandbox.ts`, `engine/error-report.ts`, `engine/fallback-router.ts`
 - [x] Stage 4A: implementasi `sandbox/path-policy.ts`, `sandbox/shell-sandbox.ts`, `engine/error-report.ts` (bwrap driver, path policy, error report schema)
-- [ ] 4B: `bootstrapper.ts`, `worktree.ts`, `router.ts`, `fallback-router.ts`, `gate.ts`, `handoff.ts`, `telemetry/`
-- [ ] 4C: `scope-store.ts`, `scope-scheduler.ts`, `merge-queue.ts`, `rate-limiter.ts`, `runner.ts`, `adapters/opencode-adapter.ts`, `api/`
+- [x] 4B: `bootstrapper.ts`, `worktree.ts`, `gate.ts`, `router.ts`, `fallback-router.ts`, `handoff.ts`, `telemetry/event-ledger.ts`, `telemetry/pricing-cache.ts`, `adapters/rate-limiter.ts`, `adapters/worker-adapter.ts`
+- [ ] 4C: `scope-store.ts`, `scope-scheduler.ts`, `merge-queue.ts`, `runner.ts`, concrete worker adapter, `api/`
 - [ ] 5: `apps/web/` frontend (canvas, inspector, telemetry, knowledge, governance)
