@@ -16,6 +16,10 @@
  *
  * Write ownership split: this module owns the Resume Pointer, markers, and gate
  * status; the AI only writes session notes and Temuan lines.
+ *
+ * Under `bwrap`, `docs/PROGRESS.md` is RO inside worker shells. The host
+ * applies `Session notes` / `Temuan` from structured worker outputs; workers
+ * never write PROGRESS.md directly.
  */
 
 import type { StatusMarker } from './governance-loader';
@@ -28,6 +32,7 @@ export interface ProgressSection {
   body: string[];
 }
 
+/** Sentinels `—` and `tidak ada` in `Gate terakhir` decode to `NOT_RUN`. */
 export interface LastGate {
   result: 'PASS' | 'FAIL' | 'NOT_RUN';
   exitCode?: number;
@@ -37,12 +42,16 @@ export interface LastGate {
 }
 
 export interface ResumePointer {
-  /** Run identifier, e.g. `run-042` (optional for legacy docs). */
+  /**
+   * Run identifier, e.g. `run-042` (optional for legacy docs). Sentinels `—`
+   * and `tidak ada` in the `Run:` line mean unset; writer emits `—`.
+   */
   runId?: string;
   executionMode: 'sequential' | 'branch';
   /** Worktree id or path, e.g. `worktrees/run-042`. */
   worktree: string;
   lastCommit: string;
+  /** `—` / `tidak ada` sentinels in `Gate terakhir` decode to `NOT_RUN`. */
   lastGate: LastGate;
   activeCluster?: { name: string; registryRef: string };
   activeErrorRefs: string[];
@@ -53,6 +62,8 @@ export interface ResumePointer {
 
 export interface ProgressDocument {
   title: string;
+  /** Raw legend line/block preserved verbatim across parse/write. */
+  legend: string;
   summary: {
     activeSection?: string;
     updatedAt: string;
@@ -60,6 +71,14 @@ export interface ProgressDocument {
     blockedGates: string[];
   };
   pointer: ResumePointer;
+  /** Raw body of `## Keputusan terkunci (taktis)` preserved verbatim. */
+  lockedDecisions: string;
+  /** Raw body of `## Temuan` preserved verbatim. */
+  findings: string;
+  /**
+   * Section bodies are kept verbatim (including bullet vs table formatting)
+   * so parse/write round-trips do not rewrite locked decisions or findings.
+   */
   sections: ProgressSection[];
 }
 
@@ -82,6 +101,9 @@ export function parseProgress(_markdown: string): ParsedProgress {
  * Enforce exactly one `=ACT` and consistency with Ringkasan + Resume Pointer.
  * Heading prefix normalization applies when comparing the Ringkasan active
  * label with section headings (`Bagian 2: ...` ≡ `2: ...`).
+ * Also checks structural Resume Pointer invariants, including non-empty
+ * `worktree`, `retryCount <= maxRetry`, and sentinel decoding for `Run:` and
+ * `Gate terakhir` (`—` / `tidak ada`).
  */
 export function validateProgress(
   _document: ProgressDocument,

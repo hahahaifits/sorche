@@ -1,8 +1,63 @@
 {
-  "version": "1.6",
+  "version": "1.7",
   "router": {
     "mode": "full_loop",
     "default_escalation_threshold": 2
+  },
+  "bootstrap": {
+    "layout_mode": "custom_layout",
+    "brief_dir": "docs/brief",
+    "sorche_dir": "workspace",
+    "require_user_signoff": true,
+    "freeze_after_signoff": ["module_groups", "sandbox", "frozen_public_api"]
+  },
+  "docs": {
+    "index_path": "docs/INDEX.md",
+    "modules_dir": "docs/modules",
+    "validate_ref_links_in_gate": false,
+    "max_doc_hops": 2,
+    "human_only_tag": "[human-only]"
+  },
+  "sandbox": {
+    "driver": "bwrap",
+    "outside_repo": "deny",
+    "network_in_shell": false,
+    "strip_env_secrets": true,
+    "run_gate_outside_shell": true,
+    "in_repo_out_of_scope_mode": "ro_slice_only",
+    "block_unscoped_recursive_scan": true,
+    "hard_denied_in_shell": [
+      "workspace/governance/ROADMAP.md",
+      "workspace/runs/**",
+      "sorche.db*",
+      ".env*"
+    ]
+  },
+  "error_recovery": {
+    "entry_node": null,
+    "respect_graph_edges": true,
+    "max_scope_redirects": 2,
+    "context_fetch": {
+      "include_linked_docs": true,
+      "include_error_playbook": true,
+      "source_slice_lines_radius": 25,
+      "exclude_files": [
+        "workspace/governance/ROADMAP.md",
+        "workspace/runs/**",
+        "sorche.db*",
+        ".env*"
+      ]
+    },
+    "fallback_router": {
+      "enabled": false,
+      "steps": [
+        "docs_ref_lookup",
+        "ast_import_trace",
+        "fts5_error_search",
+        "human_queue"
+      ],
+      "allow_cross_cluster_auto_write": false
+    }
   },
   "nodes": [
     {
@@ -71,7 +126,9 @@
         "cross_gate_request",
         "error_marked_stale",
         "cache_drop_threshold",
-        "budget_breach"
+        "budget_breach",
+        "bootstrap_signoff_needed",
+        "scope_redirect_limit"
       ]
     }
   }

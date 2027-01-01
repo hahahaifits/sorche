@@ -2,9 +2,11 @@
  * Error-Fix Playbook (v1.5 / v1.6)
  *
  * Stores verified fixes for gate failures as one JSON file per error under
- * `workspace/knowledge/errors/<repo-relative origin path>/<signature_hash>.json`.
- * The mirror is from the REPO ROOT (no implicit `/src` prefix), e.g.
- * `workspace/knowledge/errors/apps/server/src/governance/governance-loader/<hash>.json`.
+ * `<sorche_dir>/knowledge/errors/<repo-relative-origin-path>/<signature_hash>.json`.
+ * The mirror is from the REPO ROOT (no implicit `/src` prefix); it works for
+ * both `default_v1.7` targets (`.sorche/`) and `custom_layout` dogfooding
+ * (`workspace/`), e.g.
+ * `<sorche_dir>/knowledge/errors/apps/server/src/governance/governance-loader/<hash>.json`.
  * Cross-module errors are canonically stored in the origin module's folder,
  * with lightweight pointers in the caller's `_refs.json`.
  *
@@ -68,18 +70,19 @@ export interface FtsQuery {
 
 /**
  * Scoped SQLite FTS5 fallback over the whole repo, filtered by `error_type` /
- * `gate_cmd`. Supplied by the caller/telemetry index; optional so lookup can
- * still work file-only.
+ * `gate_cmd`. Synchronous to match `bun:sqlite` and sync `lookupPlaybook`.
+ * Supplied by the caller/telemetry index; optional so lookup can still work
+ * file-only.
  */
-export type FtsSearch = (
-  query: FtsQuery,
-) => ResolvedPlaybookHit[] | Promise<ResolvedPlaybookHit[]>;
+export type FtsSearch = (query: FtsQuery) => ResolvedPlaybookHit[];
 
 export interface LookupOptions {
-  /** Workspace root containing `knowledge/` (usually `<projectRoot>/workspace`). */
+  /** SOrche state root containing `knowledge/` (e.g. `.sorche` or `workspace`). */
   workspaceRoot: string;
   /** Module where the failure was observed, e.g. `apps/server/src/auth/authn.ts`. */
   currentFile: string;
+  /** Origin module resolved from the stack trace (lookup step 2), if known. */
+  originFile?: string;
   gateCmd: string;
   errorType: string;
   message: string;
@@ -102,20 +105,24 @@ export function normalizeSignature(
 }
 
 /**
- * Pick the deepest in-repo frame as `originFile`. If the deepest frame is
- * external (e.g. `node_modules`), fall back to the deepest `src/` caller and
- * report the external module via `externalSource` (otherwise `null`).
+ * Pick the deepest in-repo frame as repo-root-relative `originFile`. If the
+ * deepest frame is external (e.g. `node_modules`), fall back to the deepest
+ * in-repo caller from the REPO ROOT (no implicit `src/` prefix) and report the
+ * external module via `externalSource` (otherwise `null`).
  */
 export function resolveOriginFile(
   _stack: string,
+  _projectRoot: string,
 ): { originFile: string; externalSource: string | null } {
   throw new Error('error-playbook: not implemented');
 }
 
 /**
- * Lookup order: local mirror folder + `_refs.json`, then origin folder, then
- * optional `searchFts` fallback (filtered FTS5 across repo). Returns up to
- * `limit` active entries ordered for tail injection.
+ * Lookup order: local mirror folder + `_refs.json`, then origin folder (from
+ * `originFile`, else stack trace), then optional `searchFts` fallback (filtered
+ * FTS5 across repo). Returns up to `limit` active entries ordered for tail
+ * injection. Entries with `status === 'stale'` are always filtered out,
+ * including results returned by `searchFts`.
  */
 export function lookupPlaybook(
   _options: LookupOptions,

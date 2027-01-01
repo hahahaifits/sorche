@@ -9,11 +9,14 @@
  *  - reject rubric leftovers in governance artifacts;
  *  - enforce exactly one `=ACT` section in PROGRESS.md, consistent with the
  *    Ringkasan and Resume Pointer;
- *  - verify the `tests/` integrity rule and frozen public API rules are wired.
+ *  - verify the `tests/` integrity rule and frozen public API rules are wired;
+ *  - when `docs.validate_ref_links_in_gate` is true, run the 0-token dead doc
+ *    ref check from `bootstrap/doc-ref-validator.ts`.
  *
- * All governance paths are read from `workspace/flows/flow.json` (never
- * hardcoded); `projectRoot` only anchors relative path resolution.
- * On failure the run aborts before consuming tokens.
+ * All governance paths are read from the project's `flow.json` config (never
+ * hardcoded; dogfooding resolves `workspace/flows/flow.json`, default layouts
+ * resolve from the configured SOrche directory); `projectRoot` only anchors
+ * relative path resolution. On failure the run aborts before consuming tokens.
  */
 
 export type AgentsScope = 'global' | 'node' | 'none';
@@ -63,7 +66,9 @@ export type DigestTrigger =
   | 'cross_gate_request'
   | 'error_marked_stale'
   | 'cache_drop_threshold'
-  | 'budget_breach';
+  | 'budget_breach'
+  | 'bootstrap_signoff_needed'
+  | 'scope_redirect_limit';
 
 export interface PreflightIssue {
   severity: 'error' | 'warning';
@@ -79,10 +84,15 @@ export interface PreflightResult {
   agentsByRole: Partial<Record<AgentRole, string>>;
 }
 
-/** Resolve the effective AGENTS scope for a node/role. */
+/**
+ * Resolve the effective AGENTS scope for a node/role.
+ * Lookup order: `node_overrides[nodeIdOrRole] ?? node_overrides[roleFallback]
+ * ?? default_scope`.
+ */
 export function resolveAgentsScope(
-  _role: AgentRole,
+  _nodeIdOrRole: string,
   _config: GovernanceConfig,
+  _roleFallback?: AgentRole,
 ): { scope: AgentsScope; path?: string } {
   throw new Error('governance-loader: not implemented');
 }

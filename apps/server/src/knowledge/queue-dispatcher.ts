@@ -38,6 +38,9 @@ export interface ExtensionPolicy {
  * Decide destination queue based on clusters, risk, frozen public API, and the
  * policy from `flow.json`. Cross-gate and breaking requests both map to
  * `human_queue` (no separate `cross_gate_queue` variant).
+ * Throws an explicit error when `requestedBy` or `targetSymbol` cannot be
+ * mapped to any cluster in `module_groups`; must never write to a nonexistent
+ * registry file.
  */
 export function decideDispatch(
   _request: ExtensionRequest,

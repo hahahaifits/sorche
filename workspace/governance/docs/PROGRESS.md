@@ -28,6 +28,7 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 - Semua path governance tetap di `workspace/governance/` dan dibaca dari `workspace/flows/flow.json` (tidak pernah hardcoded).
 - `ROADMAP.md` tidak pernah masuk konteks AI rutin (`inject_into_ai_context: false`).
 - `tests/**` terkunci bagi peran `executor`; peran `tester` pemilik perubahan test.
+- v1.7: bootstrap gate `=BLK` sampai signoff user; `layout_mode` mendukung `default_v1.7` (`.sorche/`) dan `custom_layout` (`workspace/` dogfooding, path dari `flow.json`); `bwrap` hanya membungkus shell worker (bukan `opencode serve`); `docs/PROGRESS.md` RO di shell dan ditulis host dari output terstruktur; mirror error tetap repo-root; `docs.validate_ref_links_in_gate` false sampai `docs/INDEX.md` ada.
 
 ## Temuan
 
@@ -46,6 +47,7 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 - [ ] Step 2: implementasi `apps/server/src/probe.ts` + `governance-loader.ts` (resolver scope AGENTS + preflight 0 token)
 - [ ] Implementasi `progress-sync.ts` (Resume Pointer, `=ACT`/`=DONE`/`=BLK`, arsip)
 - [ ] Implementasi `roadmap-digest.ts` (§11 append-only ROADMAP.md)
+- [x] Kontrak v1.7: `bootstrap/bootstrapper.ts` + `bootstrap/doc-ref-validator.ts`; patch governance-loader/roadmap-digest/progress-sync/error-playbook
 
 ### Bagian 3: Implementasi Knowledge Layer (v1.5) =TODO
 - [ ] `error-playbook.ts`: normalisasi signature, mirror repo root, `_refs.json`, stale `>=`
@@ -55,5 +57,6 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 
 ### Bagian 4: Core Engine & Frontend =TODO
 - [ ] `engine/` (router, gate, runner, handoff), `adapters/opencode-adapter.ts`
+- [x] Kontrak v1.7: `sandbox/path-policy.ts`, `sandbox/shell-sandbox.ts`, `engine/error-report.ts`, `engine/fallback-router.ts`
 - [ ] `api/` HTTP + WebSocket
 - [ ] UI `canvas/`, `inspector/`, `telemetry/`, `knowledge/`, `governance/`

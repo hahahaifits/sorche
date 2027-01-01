@@ -10,7 +10,9 @@
  *  - cross-gate extension request or breaking request on frozen public API;
  *  - error entry marked `stale` or `fail_after_reuse_count` rising;
  *  - cost/token budget drift or sharp cache-hit-ratio drop
- *    (`governance.roadmap.cache_drop_floor`, default 0.85).
+ *    (`governance.roadmap.cache_drop_floor`, default 0.85);
+ *  - bootstrap signoff needed (`bootstrap_signoff_needed`) or per-error
+ *    scope redirect limit reached (`scope_redirect_limit`).
  *
  * Section targeting: match the heading by prefix against
  * `## 11. Log Penting & Evaluasi Rencana` (allowing a trailing suffix such as
@@ -61,7 +63,10 @@ export function appendDigestRow(
   throw new Error('roadmap-digest: not implemented');
 }
 
-/** Format a row as a GFM table row matching the §11 header columns. */
+/**
+ * Format a row as a GFM table row matching the 6-column §11 header. Escapes
+ * `|` as `\|` and collapses newlines to spaces so the table stays intact.
+ */
 export function formatDigestRow(_row: DigestRow): string {
   throw new Error('roadmap-digest: not implemented');
 }
