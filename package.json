@@ -9,6 +9,7 @@
     "probe": "bun run apps/server/src/probe.ts"
   },
   "dependencies": {
+    "hono": "4.13.28",
     "tree-sitter-typescript": "^0.23.2",
     "web-tree-sitter": "^0.27.3",
     "zod": "^4.6.7"
