@@ -817,7 +817,8 @@ describe('Stage 4C Lane 1 regression fixes', () => {
       expect(defaultProcessChecker(1, 123)).toBe(false);
 
       store.upsertScope({ scope_id: 'lease-guard', status: '=ACT' });
-      const t0 = new Date('2027-01-02T00:00:00.000Z');
+      const wallNow = Date.now();
+      const t0 = new Date(wallNow);
       const first = store.acquireLease('lease-guard', {
         ttl_ms: 60_000,
         now: t0,
@@ -846,11 +847,11 @@ describe('Stage 4C Lane 1 regression fixes', () => {
         proc_start_time: 55,
         run_id: 'run-pgid',
         ttl_ms: 1_000,
-        now: new Date(Date.now() - 60_000),
+        now: new Date(wallNow - 60_000),
       });
       const killed: Array<{ pgid: number; signal?: string }> = [];
       const results = await store.reclaimStaleLeases({
-        now: Date.now(),
+        now: wallNow,
         processChecker: () => true,
         processKiller: (pgid, signal) => killed.push({ pgid, signal }),
         gitStatus: () => ({ dirty: false, diff: '', untracked: [] }),
