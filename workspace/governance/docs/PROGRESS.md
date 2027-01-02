@@ -11,13 +11,13 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 
 ## Resume Pointer (disinkronkan mesin)
 
-- Run: `—` | Mode eksekusi: sequential | Worktree: `main` | Commit: 9f92067
-- Gate terakhir: `PASS (exit 0)` — `bun test` + `bun run typecheck` (retry: 0/2)
+- Run: `—` | Mode eksekusi: sequential | Worktree: `main` | Commit: 3813ac2
+- Gate terakhir: `PASS (exit 0)` — `bun test` (148 pass, 10 files) + `bun run typecheck` (retry: 0/2)
 - Active cluster: `—` (belum ada registry)
 - Active error refs: `—`
 - Extension queue terkait: `—`
-- Next atomic action: Stage 4C — implement v1.8 parallel control plane (scope-store.ts, scope-scheduler.ts, merge-queue.ts) and runner/adapter/API (runner.ts, concrete worker adapter, api/server.ts) on branched lanes off main.
-- Read budget (minimal): `workspace/governance/docs/PROGRESS.md`, `workspace/flows/flow.json`, `apps/server/src/engine/router.ts`, `apps/server/src/engine/gate.ts`, `apps/server/src/adapters/worker-adapter.ts`, `apps/server/src/telemetry/event-ledger.ts`.
+- Next atomic action: Branch stage/4d-entrypoint off main to wire apps/server/src/index.ts + live /tmp smoke run, and stage/5-web-ui for the React Flow + Zustand board UI in apps/web/.
+- Read budget (minimal): `workspace/governance/docs/PROGRESS.md`, `workspace/flows/flow.json`, `apps/server/src/api/server.ts`, `apps/server/src/engine/runner.ts`, `apps/server/src/adapters/openai-compat-adapter.ts`, `apps/server/src/adapters/opencode-adapter.ts`.
 
 ## Keputusan terkunci (taktis)
 
@@ -32,6 +32,7 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 - v1.8 Hardened governance/parallel contract locked (`=WAIT` marker, `parallel.enabled: false` until deterministic parallel suite passes, surgical fenced board projection, symlink-safe `safe-path.ts`, SQLite WAL + `busy_timeout = 5000` + `synchronous = NORMAL`).
 - AST indexing uses `web-tree-sitter` + `tree-sitter-typescript` WASM on Bun 1.5.0; all knowledge JSON writes serialize via `knowledge/io-lock.ts` (`fsync` atomic rename).
 - OS shell isolation verified on `bwrap 0.11.1` (`--die-with-parent`, `--unshare-pid/ipc/net`, `--clearenv`, RO-over-RW lock precedence, `lstatSync` masks last).
+- Backend API uses `hono@4.13.28` + `hono/bun` (`createBunWebSocket`) bound to `127.0.0.1`; worker execution supports mixing `opencode-adapter` (incremental SSE + per-session isolation) and multi-provider `openai-compat-adapter` (isolated per-provider rate limiters + realpath-enforced `bwrap` tool sandbox).
 
 ## Temuan
 
@@ -64,5 +65,6 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 - [x] Kontrak v1.7: `sandbox/path-policy.ts`, `sandbox/shell-sandbox.ts`, `engine/error-report.ts`, `engine/fallback-router.ts`
 - [x] Stage 4A: implementasi `sandbox/path-policy.ts`, `sandbox/shell-sandbox.ts`, `engine/error-report.ts` (bwrap driver, path policy, error report schema)
 - [x] 4B: `bootstrapper.ts`, `worktree.ts`, `gate.ts`, `router.ts`, `fallback-router.ts`, `handoff.ts`, `telemetry/event-ledger.ts`, `telemetry/pricing-cache.ts`, `adapters/rate-limiter.ts`, `adapters/worker-adapter.ts`
-- [ ] 4C: `scope-store.ts`, `scope-scheduler.ts`, `merge-queue.ts`, `runner.ts`, concrete worker adapter, `api/`
+- [x] 4C: `scope-store.ts`, `scope-scheduler.ts`, `merge-queue.ts`, `runner.ts`, `adapters/openai-compat-adapter.ts`, `adapters/opencode-adapter.ts`, `api/server.ts`
+- [ ] 4D: `apps/server/src/index.ts` (server entrypoint + live smoke)
 - [ ] 5: `apps/web/` frontend (canvas, inspector, telemetry, knowledge, governance)
