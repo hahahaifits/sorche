@@ -564,6 +564,103 @@ describe('event-ledger', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('listRuns, listEvents, and setOnTelemetryEvent hook', () => {
+    const root = makeTempDir('sorche-telemetry-list-');
+    try {
+      const ledger = TelemetryLedger.open(
+        join(root, 'sorche.db'),
+        join(root, 'runs'),
+      );
+      try {
+        const received: Array<{
+          run_id: string;
+          event_type: string;
+          seq: number;
+        }> = [];
+        ledger.setOnTelemetryEvent((event) => {
+          received.push({
+            run_id: event.run_id,
+            event_type: event.event_type,
+            seq: event.seq,
+          });
+          if (event.seq === 2) throw new Error('listener boom');
+        });
+        ledger.recordEvent({
+          run_id: 'run-a',
+          scope_id: 'scope-1',
+          event_type: 'usage',
+          payload: {
+            prompt_tokens: 100,
+            cached_tokens: 40,
+            completion_tokens: 10,
+            estimated_cost_usd: 0.25,
+          },
+        });
+        expect(() =>
+          ledger.recordEvent({
+            run_id: 'run-a',
+            scope_id: 'scope-2',
+            event_type: 'gate',
+            payload: { passed: true },
+          }),
+        ).not.toThrow();
+        ledger.recordEvent({
+          run_id: 'run-a',
+          scope_id: 'scope-1',
+          event_type: 'gate',
+          payload: { passed: false },
+        });
+        ledger.recordEvent({
+          run_id: 'run-b',
+          scope_id: 'scope-1',
+          event_type: 'status',
+          payload: { note: 'newer' },
+        });
+
+        expect(received.map((entry) => entry.seq)).toEqual([1, 2, 3, 4]);
+        expect(received[0]).toEqual({
+          run_id: 'run-a',
+          event_type: 'usage',
+          seq: 1,
+        });
+
+        const runs = ledger.listRuns();
+        expect(runs.map((run) => run.runId)).toEqual(['run-b', 'run-a']);
+        const runA = runs.find((run) => run.runId === 'run-a')!;
+        expect(runA.eventCount).toBe(3);
+        expect(runA.totalCostUsd).toBeCloseTo(0.25, 10);
+        expect(runA.passedGates).toBe(1);
+        expect(runA.failedGates).toBe(1);
+        expect(typeof runA.firstAt).toBe('string');
+        expect(typeof runA.lastAt).toBe('string');
+
+        const events = ledger.listEvents('run-a');
+        expect(events.map((event) => event.id)).toEqual([1, 2, 3]);
+        expect(events[0]?.run_id).toBe('run-a');
+        expect(events[0]?.scope_id).toBe('scope-1');
+        expect(events[0]?.event_type).toBe('usage');
+        expect(events[0]?.payload.prompt_tokens).toBe(100);
+        expect(events[0]?.cached_tokens).toBe(40);
+        expect(events[0]?.estimated_cost_usd).toBeCloseTo(0.25, 10);
+        expect(ledger.listEvents('run-a', { sinceId: 1 }).map((e) => e.id))
+          .toEqual([2, 3]);
+        expect(ledger.listEvents('run-a', { limit: 2 }).map((e) => e.id))
+          .toEqual([1, 2]);
+        expect(
+          ledger.listEvents('run-a', { scopeId: 'scope-2' }).map((e) => e.id),
+        ).toEqual([2]);
+
+        ledger.setOnTelemetryEvent(undefined);
+        ledger.recordEvent({ run_id: 'run-c', event_type: 'status' });
+        expect(received.length).toBe(4);
+      } finally {
+        ledger.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('rate-limiter', () => {

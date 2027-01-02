@@ -72,6 +72,36 @@ export interface RunSummaryOptions {
   cacheDropFloor?: number;
 }
 
+export interface TelemetryRunListEntry {
+  runId: string;
+  eventCount: number;
+  totalCostUsd: number;
+  passedGates: number;
+  failedGates: number;
+  firstAt: string;
+  lastAt: string;
+}
+
+export interface TelemetryEventRow {
+  id: number;
+  run_id: string;
+  scope_id: string | null;
+  node_id: string | null;
+  event_type: TelemetryEventType;
+  payload: Record<string, unknown>;
+  prompt_tokens: number;
+  cached_tokens: number;
+  completion_tokens: number;
+  estimated_cost_usd: number;
+  created_at: string;
+}
+
+export interface ListEventsOptions {
+  sinceId?: number;
+  limit?: number;
+  scopeId?: string;
+}
+
 export interface RunSummary {
   runId: string;
   eventCount: number;
@@ -231,6 +261,7 @@ function serializePayloadValue(value: unknown): unknown {
 export class TelemetryLedger {
   private db: Database | null = null;
   private runsRoot = '';
+  private telemetryListener?: (event: RecordedTelemetryEvent) => void;
 
   constructor(dbPath?: string, runsRoot?: string) {
     if (dbPath !== undefined && runsRoot !== undefined) {
@@ -290,6 +321,12 @@ export class TelemetryLedger {
       this.db.close();
       this.db = null;
     }
+  }
+
+  setOnTelemetryEvent(
+    listener: ((event: RecordedTelemetryEvent) => void) | undefined,
+  ): void {
+    this.telemetryListener = listener;
   }
 
   private requireDb(): Database {
@@ -420,6 +457,16 @@ export class TelemetryLedger {
     });
     const recorded = write.immediate();
 
+    // Notify live listeners after the SQLite commit succeeds. Listener
+    // failures must never break the write or the JSONL mirror.
+    if (this.telemetryListener) {
+      try {
+        this.telemetryListener(recorded);
+      } catch {
+        // ignore listener failures
+      }
+    }
+
     // Mirror the committed event only after the SQLite transaction succeeds:
     // disk I/O never holds the BEGIN IMMEDIATE write lock, and a rolled-back
     // write can never leave a phantom JSONL line behind.
@@ -444,6 +491,152 @@ export class TelemetryLedger {
     };
     appendFileSync(eventsPath, `${JSON.stringify(line)}\n`, 'utf8');
     return recorded;
+  }
+
+  /** Recent runs ordered newest-first (by latest committed event). */
+  listRuns(limit = 30): TelemetryRunListEntry[] {
+    const db = this.requireDb();
+    const safeLimit = Number.isFinite(limit)
+      ? Math.max(1, Math.min(200, Math.trunc(limit)))
+      : 30;
+    const rows = db
+      .query<
+        {
+          run_id: string;
+          event_count: number;
+          total_cost_usd: number | null;
+          first_at: string | null;
+          last_at: string | null;
+          last_seq: number | null;
+        },
+        [number]
+      >(
+        `SELECT run_id,
+                COUNT(*) AS event_count,
+                SUM(estimated_cost_usd) AS total_cost_usd,
+                MIN(created_at) AS first_at,
+                MAX(created_at) AS last_at,
+                MAX(seq) AS last_seq
+         FROM telemetry_events
+         GROUP BY run_id
+         ORDER BY last_seq DESC
+         LIMIT ?`,
+      )
+      .all(safeLimit);
+    const gateRowsQuery = db.query<
+      { payload_json: string },
+      [string]
+    >(
+      `SELECT payload_json FROM telemetry_events
+       WHERE run_id = ? AND event_type = 'gate'`,
+    );
+    return rows.map((row) => {
+      let passedGates = 0;
+      let failedGates = 0;
+      for (const gateRow of gateRowsQuery.all(row.run_id)) {
+        let payload: Record<string, unknown> = {};
+        try {
+          const parsed: unknown = JSON.parse(gateRow.payload_json);
+          if (
+            parsed &&
+            typeof parsed === 'object' &&
+            !Array.isArray(parsed)
+          ) {
+            payload = parsed as Record<string, unknown>;
+          }
+        } catch {
+          payload = {};
+        }
+        const passed = gatePassed(payload);
+        if (passed === true) passedGates++;
+        else if (passed === false) failedGates++;
+      }
+      return {
+        runId: row.run_id,
+        eventCount: Number(row.event_count ?? 0),
+        totalCostUsd: roundNumber(
+          normalizeNonNegative(row.total_cost_usd ?? 0),
+        ),
+        passedGates,
+        failedGates,
+        firstAt: row.first_at ?? '',
+        lastAt: row.last_at ?? '',
+      };
+    });
+  }
+
+  /** Ordered telemetry rows for one run, optionally filtered after `sinceId`. */
+  listEvents(
+    runIdInput: string,
+    options: ListEventsOptions = {},
+  ): TelemetryEventRow[] {
+    const db = this.requireDb();
+    const runId = assertSafeRunId(runIdInput);
+    const safeLimit =
+      options.limit !== undefined && Number.isFinite(options.limit)
+        ? Math.max(1, Math.min(500, Math.trunc(options.limit)))
+        : 200;
+    const sinceId =
+      options.sinceId !== undefined && Number.isFinite(options.sinceId)
+        ? Math.max(0, Math.trunc(options.sinceId))
+        : 0;
+    const conditions = ['run_id = ?', 'seq > ?'];
+    const params: Array<string | number> = [runId, sinceId];
+    if (options.scopeId !== undefined) {
+      conditions.push('scope_id = ?');
+      params.push(options.scopeId);
+    }
+    params.push(safeLimit);
+    const rows = db
+      .query<
+        {
+          seq: number;
+          run_id: string;
+          scope_id: string | null;
+          node_id: string | null;
+          event_type: string;
+          payload_json: string;
+          prompt_tokens: number;
+          cached_tokens: number;
+          completion_tokens: number;
+          estimated_cost_usd: number;
+          created_at: string;
+        },
+        Array<string | number>
+      >(
+        `SELECT seq, run_id, scope_id, node_id, event_type, payload_json,
+                prompt_tokens, cached_tokens, completion_tokens,
+                estimated_cost_usd, created_at
+         FROM telemetry_events
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY seq ASC
+         LIMIT ?`,
+      )
+      .all(...params);
+    return rows.map((row) => {
+      let payload: Record<string, unknown> = {};
+      try {
+        const parsed: unknown = JSON.parse(row.payload_json);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          payload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        payload = {};
+      }
+      return {
+        id: Number(row.seq),
+        run_id: row.run_id,
+        scope_id: row.scope_id,
+        node_id: row.node_id,
+        event_type: row.event_type as TelemetryEventType,
+        payload,
+        prompt_tokens: normalizeTokens(row.prompt_tokens),
+        cached_tokens: normalizeTokens(row.cached_tokens),
+        completion_tokens: normalizeTokens(row.completion_tokens),
+        estimated_cost_usd: normalizeNonNegative(row.estimated_cost_usd),
+        created_at: row.created_at,
+      };
+    });
   }
 
   summarizeRun(

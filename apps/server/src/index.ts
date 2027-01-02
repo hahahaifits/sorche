@@ -10,8 +10,10 @@
  *  - provides idempotent graceful shutdown and a safe CLI.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import {
+  dirname,
   isAbsolute,
   relative,
   resolve,
@@ -22,7 +24,14 @@ import { createOpenAICompatAdapter, type ProviderEndpointConfig } from './adapte
 import { createOpenCodeAdapter } from './adapters/opencode-adapter';
 import { SharedRateLimiter } from './adapters/rate-limiter';
 import type { WorkerAdapter } from './adapters/worker-adapter';
-import { createSOrcheApp, type SOrcheApiHandle } from './api/server';
+import {
+  createSOrcheApp,
+  type SOrcheApiHandle,
+  type SOrcheRuntimeState,
+  type WorkspaceBridge,
+  type WorkspacePreflightSummary,
+  type WorkspaceSummary,
+} from './api/server';
 import {
   createRunner,
   type Runner,
@@ -84,7 +93,9 @@ export interface LoadedProvidersResult {
 }
 
 export interface BootSOrcheServerOptions {
-  projectRoot: string;
+  projectRoot?: string;
+  /** Start with no project loaded yet (Tauri Studio idle boot). */
+  idle?: boolean;
   port?: number;
   hostname?: string;
   host?: string;
@@ -104,6 +115,8 @@ export interface BootSOrcheServerOptions {
   runId?: string;
   /** Built web UI directory to serve on the same port (optional). */
   staticDir?: string;
+  /** Override ~/.config/sorche/recent.json (tests stay strictly in /tmp). */
+  recentProjectsPath?: string;
 }
 
 export interface BootSOrcheServerResult {
@@ -118,6 +131,8 @@ export interface BootSOrcheServerResult {
   shutdown: () => Promise<void>;
   layoutMode: string;
   providers: LoadedProvidersResult;
+  opened: boolean;
+  projectRoot: string | null;
 }
 
 interface HostProviderInput {
@@ -657,23 +672,100 @@ function pickAdapterKeyForNode(
   return Object.keys(adapters)[0] ?? 'openai_compat';
 }
 
-/** Boot the full SOrche server (Control Plane + API + WS). */
-export async function bootSOrcheServer(
+interface PreparedWorkspace {
+  projectRoot: string;
+  flow: FlowConfig;
+  layoutMode: string;
+  sorcheDir: string;
+  dbPath: string;
+  stateDir: string;
+  runsRoot: string;
+  progressPath: string;
+  integrationWorktree: string;
+  workspaceRoot: string;
+  loadedProviders: LoadedProvidersResult;
+  adapters: Record<string, WorkerAdapter>;
+  rateLimiters: Record<string, SharedRateLimiter>;
+  preflight: WorkspacePreflightSummary;
+}
+
+interface ActiveWorkspace {
+  runtime: SOrcheRuntimeState;
+  prepared: PreparedWorkspace;
+}
+
+function emptyLoadedProviders(): LoadedProvidersResult {
+  return {
+    providers: {},
+    providerRegistry: {},
+    providerIds: [],
+    rateLimiters: {},
+    adapters: {},
+  };
+}
+
+function applyModelOverride(
+  flow: FlowConfig,
+  modelOverride?: string,
+): FlowConfig {
+  if (!modelOverride) return flow;
+  let cloned: FlowConfig;
+  try {
+    cloned = JSON.parse(JSON.stringify(flow)) as FlowConfig;
+  } catch {
+    cloned = { ...flow };
+  }
+  const record = cloned as unknown as RunnerFlowConfig &
+    Record<string, unknown>;
+  record.default_model = modelOverride;
+  if (Array.isArray(record.nodes)) {
+    record.nodes = record.nodes.map((node) => ({
+      ...node,
+      pinned_model: modelOverride,
+    }));
+  }
+  return cloned;
+}
+
+async function prepareWorkspace(
   options: BootSOrcheServerOptions,
-): Promise<BootSOrcheServerResult> {
-  const env = options.env ?? (process.env as HostEnv);
-  const projectRoot = resolve(options.projectRoot);
+  projectRootInput: string,
+  env: HostEnv,
+): Promise<PreparedWorkspace> {
+  const projectRoot = resolve(projectRootInput);
   const loadedFlow = discoverAndValidateFlow(projectRoot, options.flowPath);
   const { flow, layoutMode } = loadedFlow;
 
-  if (options.skipPreflight !== true) {
+  let preflightOk = true;
+  let preflightIssues: PreflightIssue[] = [];
+  try {
     const preflight = await runPreflight(projectRoot, options.flowPath);
-    if (!preflight.ok) {
-      throw new Error(
-        `Preflight failed: ${formatPreflightFailure(preflight.issues)}`,
-      );
-    }
+    preflightOk = preflight.ok;
+    preflightIssues = preflight.issues;
+  } catch (error) {
+    preflightOk = false;
+    preflightIssues = [
+      {
+        severity: 'error',
+        code: 'preflight_exception',
+        message: error instanceof Error ? error.message : String(error),
+      } as PreflightIssue,
+    ];
   }
+  if (options.skipPreflight !== true && !preflightOk) {
+    throw new Error(
+      `Preflight failed: ${formatPreflightFailure(preflightIssues)}`,
+    );
+  }
+  const preflight: WorkspacePreflightSummary = {
+    ok: preflightOk,
+    issues: preflightIssues.map((issue) => ({
+      severity: issue.severity,
+      code: issue.code,
+      message: issue.message,
+      ...(issue.path !== undefined ? { path: issue.path } : {}),
+    })),
+  };
 
   const sorcheDirPath = resolveInsideProject(
     projectRoot,
@@ -724,131 +816,96 @@ export async function bootSOrcheServer(
     ...loadedProviders.rateLimiters,
     ...(options.rateLimiters ?? {}),
   };
+  return {
+    projectRoot,
+    flow,
+    layoutMode,
+    sorcheDir: flow.bootstrap.sorche_dir,
+    dbPath,
+    stateDir,
+    runsRoot,
+    progressPath,
+    integrationWorktree,
+    workspaceRoot,
+    loadedProviders,
+    adapters,
+    rateLimiters,
+    preflight,
+  };
+}
 
+function createActiveWorkspace(
+  prepared: PreparedWorkspace,
+  options: BootSOrcheServerOptions,
+): ActiveWorkspace {
   let store: ScopeStore | undefined;
   let ledger: TelemetryLedger | undefined;
-  let apiHandle: SOrcheApiHandle | undefined;
-  let server: Bun.Server<unknown> | undefined;
   try {
     store = new ScopeStoreClass({
-      dbPath,
-      stateDir,
-      repoRoot: projectRoot,
-      progressPath,
-      runsRoot,
-      autoReclaimCleanLease: flow.parallel.auto_reclaim_clean_lease,
+      dbPath: prepared.dbPath,
+      stateDir: prepared.stateDir,
+      repoRoot: prepared.projectRoot,
+      progressPath: prepared.progressPath,
+      runsRoot: prepared.runsRoot,
+      autoReclaimCleanLease:
+        prepared.flow.parallel.auto_reclaim_clean_lease,
     });
-    ledger = TelemetryLedger.open(dbPath, runsRoot);
-    const runner = createRunner({
-      flow: flow as unknown as RunnerFlowConfig,
-      projectRoot,
+    ledger = TelemetryLedger.open(prepared.dbPath, prepared.runsRoot);
+    const runtime: SOrcheRuntimeState = {
+      projectRoot: prepared.projectRoot,
       store,
       ledger,
-      adapters,
-      resolveAdapter: (node: RunnerFlowNode, _scope?: ScopeRecord) =>
-        pickAdapterKeyForNode(node, loadedProviders.providers, adapters),
-      rateLimiters,
-      runsRoot,
-      integrationBranch: flow.parallel.integration_branch,
-      integrationWorktree,
-      preflight: options.skipPreflight !== true,
-      skipPreflight: options.skipPreflight === true,
-      ...(options.runId ? { runId: options.runId } : {}),
-    });
-
-    const hostname =
-      options.hostname ?? options.host ?? env.SORCHE_HOST ?? DEFAULT_HOST;
-    const port =
-      options.port ??
-      (env.SORCHE_PORT !== undefined && env.SORCHE_PORT.trim() !== ''
-        ? Number(env.SORCHE_PORT)
-        : DEFAULT_PORT);
-    if (!Number.isInteger(port) || port < 0 || port > 65535) {
-      throw new Error(`Invalid port: ${String(port)}`);
-    }
-
-    const envStaticDir =
-      env.SORCHE_WEB_DIST && env.SORCHE_WEB_DIST.trim() !== ''
-        ? env.SORCHE_WEB_DIST.trim()
-        : undefined;
-    const repoStaticDir = resolve(SORCHE_REPO_ROOT, 'apps/web/dist');
-    const staticDir =
-      options.staticDir !== undefined
-        ? resolve(options.staticDir)
-        : envStaticDir !== undefined
-          ? resolve(envStaticDir)
-          : existsSync(resolve(repoStaticDir, 'index.html'))
-            ? repoStaticDir
-            : undefined;
-
-    apiHandle = createSOrcheApp({
-      projectRoot,
-      store,
-      ledger,
-      runner,
-      workspaceRoot,
-      sorcheDir: flow.bootstrap.sorche_dir,
-      parallelEnabled: flow.parallel.enabled,
-      hostname,
-      port,
-      ...(staticDir !== undefined ? { staticDir } : {}),
-      ...(options.maxBoardEvents !== undefined
-        ? { maxBoardEvents: options.maxBoardEvents }
-        : {}),
-    });
-    server = apiHandle.start(port, hostname) as unknown as Bun.Server<unknown>;
-    const actualPort =
-      Number((server as unknown as { port?: number }).port) || port;
-    const url = `http://${hostname}:${actualPort}`;
-    const wsUrl = `ws://${hostname}:${actualPort}/ws/board`;
-
-    let shutdownPromise: Promise<void> | null = null;
-    const shutdown = (): Promise<void> => {
-      if (shutdownPromise) return shutdownPromise;
-      shutdownPromise = (async () => {
-        try {
-          await runner.abortRun();
-        } catch {
-          // ignore runner shutdown errors
-        }
-        try {
-          apiHandle?.stop();
-        } catch {
-          // ignore server stop errors
-        }
-        try {
-          ledger?.close();
-        } catch {
-          // ignore ledger close errors
-        }
-        try {
-          store?.close();
-        } catch {
-          // ignore store close errors
-        }
-      })();
-      return shutdownPromise;
+      workspaceRoot: prepared.workspaceRoot,
+      sorcheDir: prepared.sorcheDir,
+      providerIds: prepared.loadedProviders.providerIds,
+      layoutMode: prepared.layoutMode,
+      parallelEnabled: prepared.flow.parallel.enabled === true,
     };
-
-    return {
-      server,
-      port: actualPort,
-      url,
-      wsUrl,
-      store,
-      ledger,
-      runner,
-      app: apiHandle.app,
-      shutdown,
-      layoutMode,
-      providers: loadedProviders,
+    const makeRunner = (overrides: {
+      runId?: string;
+      modelOverride?: string;
+    }): Runner => {
+      const flowForRun = applyModelOverride(
+        prepared.flow,
+        overrides.modelOverride,
+      );
+      const runner = createRunner({
+        flow: flowForRun as unknown as RunnerFlowConfig,
+        projectRoot: prepared.projectRoot,
+        store: store!,
+        ledger: ledger!,
+        adapters: prepared.adapters,
+        resolveAdapter: (node: RunnerFlowNode, _scope?: ScopeRecord) =>
+          pickAdapterKeyForNode(
+            node,
+            prepared.loadedProviders.providers,
+            prepared.adapters,
+          ),
+        rateLimiters: prepared.rateLimiters,
+        runsRoot: prepared.runsRoot,
+        integrationBranch: flowForRun.parallel.integration_branch,
+        integrationWorktree: prepared.integrationWorktree,
+        preflight: options.skipPreflight !== true,
+        skipPreflight: options.skipPreflight === true,
+        ...(overrides.runId ? { runId: overrides.runId } : {}),
+      });
+      runtime.runner = runner;
+      return runner;
     };
+    runtime.createRunner = (overrides) =>
+      makeRunner({
+        ...(overrides.runId !== undefined
+          ? { runId: overrides.runId }
+          : {}),
+        ...(overrides.modelOverride !== undefined
+          ? { modelOverride: overrides.modelOverride }
+          : {}),
+      });
+    runtime.runner = makeRunner(
+      options.runId ? { runId: options.runId } : {},
+    );
+    return { runtime, prepared };
   } catch (error) {
-    try {
-      apiHandle?.stop();
-    } catch {
-      // ignore
-    }
     try {
       ledger?.close();
     } catch {
@@ -861,6 +918,375 @@ export async function bootSOrcheServer(
     }
     throw error;
   }
+}
+
+async function disposeActiveWorkspace(
+  active: ActiveWorkspace | null,
+): Promise<void> {
+  if (!active) return;
+  try {
+    await active.runtime.runner?.abortRun();
+  } catch {
+    // ignore abort errors during close
+  }
+  try {
+    active.runtime.ledger.close();
+  } catch {
+    // ignore ledger close errors
+  }
+  try {
+    active.runtime.store.close();
+  } catch {
+    // ignore store close errors
+  }
+}
+
+function readRecentProjects(filePath: string): string[] {
+  try {
+    if (!existsSync(filePath)) return [];
+    const parsed: unknown = JSON.parse(readFileSync(filePath, 'utf8'));
+    let rawList: unknown;
+    if (Array.isArray(parsed)) {
+      rawList = parsed;
+    } else if (parsed && typeof parsed === 'object') {
+      const record = parsed as Record<string, unknown>;
+      rawList = record.projects ?? record.recentProjects ?? record.recent;
+    }
+    if (!Array.isArray(rawList)) return [];
+    const out: string[] = [];
+    for (const item of rawList) {
+      if (typeof item === 'string' && item.trim() !== '' && !out.includes(item)) {
+        out.push(item);
+      }
+    }
+    return out.slice(0, 50);
+  } catch {
+    return [];
+  }
+}
+
+function persistRecentProject(
+  filePath: string,
+  projectRoot: string,
+): string[] {
+  const normalized = resolve(projectRoot);
+  const next = [
+    normalized,
+    ...readRecentProjects(filePath).filter(
+      (entry) => resolve(entry) !== normalized,
+    ),
+  ].slice(0, 20);
+  try {
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(
+      filePath,
+      `${JSON.stringify({ projects: next, recentProjects: next }, null, 2)}\n`,
+      'utf8',
+    );
+  } catch {
+    // Recent-project persistence is best effort.
+  }
+  return next;
+}
+
+function envWithProjectParentDotEnv(
+  baseEnv: HostEnv,
+  projectRoot: string,
+): HostEnv {
+  try {
+    return loadHostEnvFile({
+      projectRoot,
+      sorcheRepoRoot: projectRoot,
+      baseEnv,
+    });
+  } catch {
+    return { ...baseEnv };
+  }
+}
+
+/** Boot the full SOrche server (Control Plane + API + WS). */
+export async function bootSOrcheServer(
+  options: BootSOrcheServerOptions = {},
+): Promise<BootSOrcheServerResult> {
+  const env = options.env ?? (process.env as HostEnv);
+  const hostname =
+    options.hostname ?? options.host ?? env.SORCHE_HOST ?? DEFAULT_HOST;
+  const port =
+    options.port ??
+    (env.SORCHE_PORT !== undefined && env.SORCHE_PORT.trim() !== ''
+      ? Number(env.SORCHE_PORT)
+      : DEFAULT_PORT);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid port: ${String(port)}`);
+  }
+
+  const envStaticDir =
+    env.SORCHE_WEB_DIST && env.SORCHE_WEB_DIST.trim() !== ''
+      ? env.SORCHE_WEB_DIST.trim()
+      : undefined;
+  const repoStaticDir = resolve(SORCHE_REPO_ROOT, 'apps/web/dist');
+  const staticDir =
+    options.staticDir !== undefined
+      ? resolve(options.staticDir)
+      : envStaticDir !== undefined
+        ? resolve(envStaticDir)
+        : existsSync(resolve(repoStaticDir, 'index.html'))
+          ? repoStaticDir
+          : undefined;
+
+  const recentProjectsPath = options.recentProjectsPath
+    ? resolve(options.recentProjectsPath)
+    : resolve(homedir(), '.config', 'sorche', 'recent.json');
+
+  let activeWorkspace: ActiveWorkspace | null = null;
+  let preflightSummary: WorkspacePreflightSummary | null = null;
+  const shouldOpenInitial =
+    options.idle !== true &&
+    typeof options.projectRoot === 'string' &&
+    options.projectRoot.trim() !== '';
+  if (shouldOpenInitial) {
+    const prepared = await prepareWorkspace(
+      options,
+      options.projectRoot!,
+      env,
+    );
+    activeWorkspace = createActiveWorkspace(prepared, options);
+    preflightSummary = prepared.preflight;
+  }
+
+  const getRuntime = (): SOrcheRuntimeState | null =>
+    activeWorkspace ? activeWorkspace.runtime : null;
+
+  const buildSummary = (): WorkspaceSummary => ({
+    opened: activeWorkspace !== null,
+    projectRoot: activeWorkspace ? activeWorkspace.runtime.projectRoot : null,
+    layoutMode: activeWorkspace ? activeWorkspace.prepared.layoutMode : null,
+    providerIds: activeWorkspace
+      ? [...activeWorkspace.prepared.loadedProviders.providerIds]
+      : [],
+    preflight: preflightSummary,
+    recentProjects: readRecentProjects(recentProjectsPath),
+  });
+
+  const closeActiveWorkspace = async (): Promise<void> => {
+    const old = activeWorkspace;
+    activeWorkspace = null;
+    preflightSummary = null;
+    await disposeActiveWorkspace(old);
+  };
+
+  let workspaceOpQueue: Promise<unknown> = Promise.resolve();
+  const runWorkspaceOp = <T>(op: () => Promise<T>): Promise<T> => {
+    const result = workspaceOpQueue.then(op, op);
+    workspaceOpQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  };
+
+  const workspaceBridge: WorkspaceBridge = {
+    summary: () => buildSummary(),
+    open: (projectRootInput) =>
+      runWorkspaceOp(async () => {
+        if (
+          typeof projectRootInput !== 'string' ||
+          projectRootInput.trim() === ''
+        ) {
+          return {
+            ok: false,
+            status: 400,
+            error: 'Invalid project directory',
+          };
+        }
+        const root = resolve(projectRootInput.trim());
+        try {
+          if (!existsSync(root) || !statSync(root).isDirectory()) {
+            return {
+              ok: false,
+              status: 400,
+              error: 'Project directory does not exist',
+            };
+          }
+        } catch {
+          return {
+            ok: false,
+            status: 400,
+            error: 'Project directory does not exist',
+          };
+        }
+        let envForOpen: HostEnv = env;
+        let prepared: PreparedWorkspace;
+        try {
+          envForOpen = envWithProjectParentDotEnv(env, root);
+          prepared = await prepareWorkspace(options, root, envForOpen);
+        } catch (error) {
+          const message = redactHostSecrets(
+            error instanceof Error ? error.message : String(error),
+            envForOpen,
+          );
+          return {
+            ok: false,
+            status: 400,
+            error: message || 'Failed to open project',
+          };
+        }
+        let created: ActiveWorkspace;
+        try {
+          await closeActiveWorkspace();
+          created = createActiveWorkspace(prepared, options);
+        } catch (error) {
+          const message = redactHostSecrets(
+            error instanceof Error ? error.message : String(error),
+            envForOpen,
+          );
+          return {
+            ok: false,
+            status: 400,
+            error: message || 'Failed to open project',
+          };
+        }
+        activeWorkspace = created;
+        preflightSummary = prepared.preflight;
+        persistRecentProject(recentProjectsPath, root);
+        return {
+          ok: true,
+          projectRoot: root,
+          summary: buildSummary(),
+        };
+      }),
+    close: () =>
+      runWorkspaceOp(async () => {
+        await closeActiveWorkspace();
+        return { ok: true, summary: buildSummary() };
+      }),
+  };
+
+  let apiHandle: SOrcheApiHandle | undefined;
+  let server: Bun.Server<unknown>;
+  try {
+    apiHandle = createSOrcheApp({
+      getRuntime,
+      workspace: workspaceBridge,
+      hostname,
+      port,
+      ...(staticDir !== undefined ? { staticDir } : {}),
+      ...(options.maxBoardEvents !== undefined
+        ? { maxBoardEvents: options.maxBoardEvents }
+        : {}),
+    });
+    server = apiHandle.start(port, hostname) as unknown as Bun.Server<unknown>;
+  } catch (error) {
+    try {
+      apiHandle?.stop();
+    } catch {
+      // ignore
+    }
+    await closeActiveWorkspace();
+    throw error;
+  }
+
+  const actualPort =
+    Number((server as unknown as { port?: number }).port) || port;
+  const url = `http://${hostname}:${actualPort}`;
+  const wsUrl = `ws://${hostname}:${actualPort}/ws/board`;
+
+  let placeholder:
+    | {
+        store: ScopeStore;
+        ledger: TelemetryLedger;
+        runner: Runner;
+      }
+    | undefined;
+  const ensurePlaceholder = () => {
+    if (placeholder) return placeholder;
+    const store = new ScopeStoreClass({ dbPath: ':memory:' });
+    const ledger = new TelemetryLedger();
+    const runner = createRunner({
+      flow: {} as RunnerFlowConfig,
+      projectRoot: options.projectRoot
+        ? resolve(options.projectRoot)
+        : resolve(SORCHE_REPO_ROOT),
+      store,
+      ledger,
+      adapters: {},
+    });
+    placeholder = { store, ledger, runner };
+    return placeholder;
+  };
+
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      try {
+        await closeActiveWorkspace();
+      } catch {
+        // ignore workspace shutdown errors
+      }
+      try {
+        apiHandle?.stop();
+      } catch {
+        // ignore server stop errors
+      }
+      try {
+        placeholder?.ledger.close();
+      } catch {
+        // ignore ledger close errors
+      }
+      try {
+        placeholder?.store.close();
+      } catch {
+        // ignore store close errors
+      }
+    })();
+    return shutdownPromise;
+  };
+
+  return {
+    server,
+    port: actualPort,
+    url,
+    wsUrl,
+    get store() {
+      return activeWorkspace
+        ? activeWorkspace.runtime.store
+        : ensurePlaceholder().store;
+    },
+    get ledger() {
+      return activeWorkspace
+        ? activeWorkspace.runtime.ledger
+        : ensurePlaceholder().ledger;
+    },
+    get runner() {
+      return (
+        activeWorkspace?.runtime.runner ?? ensurePlaceholder().runner
+      );
+    },
+    app: apiHandle.app,
+    shutdown,
+    get layoutMode() {
+      return activeWorkspace ? activeWorkspace.prepared.layoutMode : 'idle';
+    },
+    get providers() {
+      return activeWorkspace
+        ? activeWorkspace.prepared.loadedProviders
+        : emptyLoadedProviders();
+    },
+    get opened() {
+      return activeWorkspace !== null;
+    },
+    get projectRoot() {
+      return activeWorkspace ? activeWorkspace.runtime.projectRoot : null;
+    },
+  };
+}
+
+/** Desktop helper: boots idle unless a projectRoot is explicitly provided. */
+export async function bootSOrcheDesktopServer(
+  options: BootSOrcheServerOptions = {},
+): Promise<BootSOrcheServerResult> {
+  return bootSOrcheServer(options);
 }
 
 export interface LoadHostEnvFileOptions {
@@ -943,6 +1369,7 @@ export interface CliArgs {
   hostname?: string;
   preflightOnly: boolean;
   envFile?: string;
+  idle: boolean;
 }
 
 export function parseCliArgs(argv: string[]): CliArgs {
@@ -951,6 +1378,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let hostname: string | undefined;
   let preflightOnly = false;
   let envFile: string | undefined;
+  let idle = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--project') {
@@ -971,11 +1399,13 @@ export function parseCliArgs(argv: string[]): CliArgs {
       envFile = value;
     } else if (arg === '--preflight-only') {
       preflightOnly = true;
+    } else if (arg === '--idle') {
+      idle = true;
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`);
     }
   }
-  return { projectRoot, port, hostname, preflightOnly, envFile };
+  return { projectRoot, port, hostname, preflightOnly, envFile, idle };
 }
 
 async function runCli(): Promise<void> {
@@ -984,7 +1414,7 @@ async function runCli(): Promise<void> {
     const args = parseCliArgs(process.argv.slice(2));
     env = loadHostEnvFile({
       ...(args.envFile !== undefined ? { envFile: args.envFile } : {}),
-      projectRoot: args.projectRoot,
+      ...(args.idle ? {} : { projectRoot: args.projectRoot }),
       baseEnv: env,
     });
     if (args.preflightOnly) {
@@ -1002,7 +1432,7 @@ async function runCli(): Promise<void> {
       process.exit(result.ok ? 0 : 1);
     }
     const booted = await bootSOrcheServer({
-      projectRoot: args.projectRoot,
+      ...(args.idle ? { idle: true } : { projectRoot: args.projectRoot }),
       ...(args.port !== undefined ? { port: args.port } : {}),
       ...(args.hostname !== undefined ? { hostname: args.hostname } : {}),
       env,
@@ -1013,6 +1443,7 @@ async function runCli(): Promise<void> {
         url: booted.url,
         wsUrl: booted.wsUrl,
         port: booted.port,
+        opened: booted.opened,
       }),
     );
     let shuttingDown = false;

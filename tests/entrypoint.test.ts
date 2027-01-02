@@ -10,6 +10,7 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { SharedRateLimiter } from '../apps/server/src/adapters/rate-limiter';
 import {
+  bootSOrcheDesktopServer,
   bootSOrcheServer,
   loadHostEnvFile,
   loadProvidersFromEnv,
@@ -456,6 +457,225 @@ describe('Stage 4D entrypoint', () => {
       expect(existsSync(join(failing.projectRoot, 'sorche.db'))).toBe(false);
     } finally {
       cleanupTempProject(failing);
+    }
+  });
+
+  test('idle boot, workspace open/close, local-only CORS, and --idle flag', async () => {
+    const temp = createValidProjectFixture();
+    const recentDir = mkdtempSync('/tmp/sorche-recent-');
+    const recentProjectsPath = join(recentDir, 'recent.json');
+    const parentSecret = 'sk-parent-env-secret-never-leak';
+    writeFileSync(
+      join(temp.baseDir, '.env'),
+      `OPENCODE_API_KEY=${parentSecret}\n`,
+      'utf8',
+    );
+    expect(parseCliArgs(['--idle']).idle).toBe(true);
+    expect(parseCliArgs(['--idle']).projectRoot.length).toBeGreaterThan(0);
+
+    let booted: BootSOrcheServerResult | undefined;
+    try {
+      booted = await bootSOrcheDesktopServer({
+        port: 0,
+        env: {},
+        recentProjectsPath,
+      });
+      expect(booted.opened).toBe(false);
+      expect(booted.projectRoot).toBeNull();
+      expect(booted.url.startsWith('http://127.0.0.1:')).toBe(true);
+
+      const idleWorkspaceResponse = await fetch(
+        `${booted.url}/api/workspace`,
+      );
+      expect(idleWorkspaceResponse.status).toBe(200);
+      const idleWorkspace = (await idleWorkspaceResponse.json()) as {
+        opened: boolean;
+        projectRoot: string | null;
+        layoutMode: string | null;
+        providerIds: string[];
+        preflight: unknown;
+        recentProjects: string[];
+      };
+      expect(idleWorkspace.opened).toBe(false);
+      expect(idleWorkspace.projectRoot).toBeNull();
+      expect(idleWorkspace.layoutMode).toBeNull();
+      expect(idleWorkspace.providerIds).toEqual([]);
+      expect(idleWorkspace.preflight).toBeNull();
+      expect(idleWorkspace.recentProjects).toEqual([]);
+
+      const preflightResponse = await fetch(`${booted.url}/api/health`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'tauri://localhost',
+          'Access-Control-Request-Method': 'GET',
+        },
+      });
+      expect(preflightResponse.status).toBe(204);
+      expect(
+        preflightResponse.headers.get('access-control-allow-origin'),
+      ).toBe('tauri://localhost');
+
+      const tauriGet = await fetch(`${booted.url}/api/health`, {
+        headers: { Origin: 'tauri://localhost' },
+      });
+      expect(tauriGet.status).toBe(200);
+      expect(tauriGet.headers.get('access-control-allow-origin')).toBe(
+        'tauri://localhost',
+      );
+
+      const localhostPreflight = await fetch(`${booted.url}/api/health`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'http://localhost:1420',
+          'Access-Control-Request-Method': 'POST',
+        },
+      });
+      expect(localhostPreflight.status).toBe(204);
+      expect(
+        localhostPreflight.headers.get('access-control-allow-origin'),
+      ).toBe('http://localhost:1420');
+
+      const evilPreflight = await fetch(`${booted.url}/api/health`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://evil.example',
+          'Access-Control-Request-Method': 'GET',
+        },
+      });
+      expect(evilPreflight.status).toBe(403);
+      expect(
+        evilPreflight.headers.get('access-control-allow-origin'),
+      ).toBeNull();
+
+      const evilGet = await fetch(`${booted.url}/api/health`, {
+        headers: { Origin: 'https://evil.example' },
+      });
+      expect(evilGet.status).toBe(200);
+      expect(evilGet.headers.get('access-control-allow-origin')).toBeNull();
+
+      const openResponse = await fetch(`${booted.url}/api/workspace/open`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ projectRoot: temp.projectRoot }),
+      });
+      expect(openResponse.status).toBe(200);
+      const openRaw = await openResponse.text();
+      expect(openRaw).not.toContain(parentSecret);
+      expect(openRaw).not.toContain(ROADMAP_SENTINEL);
+      const opened = JSON.parse(openRaw) as {
+        ok: boolean;
+        opened: boolean;
+        projectRoot: string | null;
+        providerIds: string[];
+        recentProjects: string[];
+      };
+      expect(opened.ok).toBe(true);
+      expect(opened.opened).toBe(true);
+      expect(opened.projectRoot).toBe(temp.projectRoot);
+      expect(opened.providerIds).toContain('opencode-go');
+      expect(opened.recentProjects).toContain(temp.projectRoot);
+      expect(existsSync(recentProjectsPath)).toBe(true);
+      expect(readFileSync(recentProjectsPath, 'utf8')).toContain(
+        temp.projectRoot,
+      );
+
+      const workspaceAfterOpen = (await (
+        await fetch(`${booted.url}/api/workspace`)
+      ).json()) as {
+        opened: boolean;
+        projectRoot: string | null;
+        recentProjects: string[];
+      };
+      expect(workspaceAfterOpen.opened).toBe(true);
+      expect(workspaceAfterOpen.projectRoot).toBe(temp.projectRoot);
+      expect(workspaceAfterOpen.recentProjects).toContain(temp.projectRoot);
+
+      const boardResponse = await fetch(`${booted.url}/api/board/scopes`);
+      expect(boardResponse.status).toBe(200);
+      const board = (await boardResponse.json()) as {
+        scopes: Array<{ scope_id: string }>;
+        latestSeq: number;
+      };
+      expect(Array.isArray(board.scopes)).toBe(true);
+      expect(typeof board.latestSeq).toBe('number');
+
+      const [simultaneousOpenA, simultaneousOpenB] = await Promise.all([
+        fetch(`${booted.url}/api/workspace/open`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ projectRoot: temp.projectRoot }),
+        }),
+        fetch(`${booted.url}/api/workspace/open`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ projectRoot: temp.projectRoot }),
+        }),
+      ]);
+      expect(simultaneousOpenA.status).toBe(200);
+      expect(simultaneousOpenB.status).toBe(200);
+      const openedA = (await simultaneousOpenA.json()) as {
+        ok: boolean;
+        opened: boolean;
+      };
+      const openedB = (await simultaneousOpenB.json()) as {
+        ok: boolean;
+        opened: boolean;
+      };
+      expect(openedA.ok && openedB.ok).toBe(true);
+      expect(openedA.opened && openedB.opened).toBe(true);
+      const workspaceAfterConcurrent = (await (
+        await fetch(`${booted.url}/api/workspace`)
+      ).json()) as { opened: boolean; projectRoot: string | null };
+      expect(workspaceAfterConcurrent.opened).toBe(true);
+      expect(workspaceAfterConcurrent.projectRoot).toBe(temp.projectRoot);
+
+      const missingDirResponse = await fetch(
+        `${booted.url}/api/workspace/open`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            projectRoot: join(temp.baseDir, 'missing-project'),
+          }),
+        },
+      );
+      expect(missingDirResponse.status).toBe(400);
+      const healthAfterBadOpen = await fetch(`${booted.url}/api/health`);
+      expect(healthAfterBadOpen.status).toBe(200);
+
+      const emptyDir = join(temp.baseDir, 'empty-project');
+      mkdirSync(emptyDir, { recursive: true });
+      const noFlowResponse = await fetch(
+        `${booted.url}/api/workspace/open`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ projectRoot: emptyDir }),
+        },
+      );
+      expect(noFlowResponse.status).toBe(400);
+      expect((await fetch(`${booted.url}/api/health`)).status).toBe(200);
+
+      const closeResponse = await fetch(
+        `${booted.url}/api/workspace/close`,
+        { method: 'POST' },
+      );
+      expect(closeResponse.status).toBe(200);
+      const closed = (await closeResponse.json()) as {
+        ok: boolean;
+        opened: boolean;
+      };
+      expect(closed.ok).toBe(true);
+      expect(closed.opened).toBe(false);
+      const workspaceAfterClose = (await (
+        await fetch(`${booted.url}/api/workspace`)
+      ).json()) as { opened: boolean; projectRoot: string | null };
+      expect(workspaceAfterClose.opened).toBe(false);
+      expect(workspaceAfterClose.projectRoot).toBeNull();
+    } finally {
+      if (booted) await booted.shutdown();
+      cleanupTempProject(temp);
+      rmSync(recentDir, { recursive: true, force: true });
     }
   });
 });

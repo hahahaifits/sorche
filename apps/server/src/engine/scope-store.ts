@@ -125,6 +125,10 @@ export type TransitionScopeResult =
   | { ok: false; reason: 'stale_epoch'; currentEpoch: number }
   | { ok: false; reason: 'not_found' };
 
+export type DeleteScopeResult =
+  | { ok: true; scope: ScopeRecord; seq: number }
+  | { ok: false; reason: 'active_scope' | 'not_found' };
+
 export type HeartbeatLeaseResult =
   | { ok: true; expiresAt: string }
   | { ok: false; reason: 'stale_epoch'; currentEpoch: number }
@@ -649,6 +653,17 @@ export class ScopeStore {
     atomicWriteFileSync(target, `${JSON.stringify(scope, null, 2)}\n`);
   }
 
+  private removeSnapshot(scopeId: string): void {
+    if (!this.stateDirAbs) return;
+    try {
+      const fileName = `${sanitizeFileComponent(scopeId)}.json`;
+      const target = resolveContainedPath(this.stateDirAbs, fileName);
+      if (existsSync(target)) rmSync(target, { force: true });
+    } catch {
+      // Snapshot cleanup is best-effort; the DB is canonical.
+    }
+  }
+
   private afterMutation(scope: ScopeRecord, event: BoardEvent): void {
     this.writeSnapshot(scope);
     this.projectProgress();
@@ -741,6 +756,41 @@ export class ScopeStore {
     if (!scope) throw new Error(`Scope vanished after upsert: ${input.scope_id}`);
     this.afterMutation(scope, event);
     return { scope, seq: event.seq };
+  }
+
+  /**
+   * Delete a non-active scope and its lease, emitting a `scope_deleted` board
+   * event. Active scopes must finish/abort before they can be removed.
+   */
+  deleteScope(scopeId: string): DeleteScopeResult {
+    this.db.exec('BEGIN IMMEDIATE');
+    let existing: ScopeRecord | null;
+    let event: BoardEvent;
+    try {
+      existing = this.getScope(scopeId);
+      if (!existing) {
+        this.safeRollback();
+        return { ok: false, reason: 'not_found' };
+      }
+      if (existing.status === '=ACT') {
+        this.safeRollback();
+        return { ok: false, reason: 'active_scope' };
+      }
+      this.db.run('DELETE FROM scope_leases WHERE scope_id = ?', [scopeId]);
+      this.db.run('DELETE FROM scopes WHERE scope_id = ?', [scopeId]);
+      event = this.insertEvent(scopeId, 'scope_deleted', {
+        scope_id: scopeId,
+        previous_status: existing.status,
+      });
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.safeRollback();
+      throw error;
+    }
+    this.removeSnapshot(scopeId);
+    this.projectProgress();
+    this.notify(event);
+    return { ok: true, scope: existing, seq: event.seq };
   }
 
   /** Acquire a lease, bump `active_epoch`, and emit a board event atomically. */

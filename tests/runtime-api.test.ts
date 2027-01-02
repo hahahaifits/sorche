@@ -259,6 +259,12 @@ interface ApiEnv {
   cleanup: () => void;
 }
 
+interface RunApiEnv extends ApiEnv {
+  runner: ReturnType<typeof createRunner>;
+  adapter: ReturnType<typeof createMockWorkerAdapter>;
+  handle: ReturnType<typeof createSOrcheApp>;
+}
+
 function createApiEnv(): ApiEnv {
   const baseDir = mkdtempSync('/tmp/sorche-runtime-');
   const projectRoot = join(baseDir, 'repo');
@@ -294,6 +300,96 @@ function createApiEnv(): ApiEnv {
     ledger,
     port,
     baseUrl: `http://127.0.0.1:${port}`,
+    cleanup: () => {
+      handle.stop();
+      try {
+        store.close();
+      } catch {
+        // ignore
+      }
+      try {
+        ledger.close();
+      } catch {
+        // ignore
+      }
+      rmSync(baseDir, { recursive: true, force: true });
+    },
+  };
+}
+
+function createRunApiEnv(runId = 'run-live-api'): RunApiEnv {
+  const baseDir = mkdtempSync('/tmp/sorche-runtime-run-');
+  const projectRoot = initTempRepo(baseDir);
+  const workspaceRoot = join(projectRoot, 'workspace');
+  const runsRoot = join(baseDir, 'runs');
+  const store = new ScopeStore({
+    dbPath: join(baseDir, 'board.db'),
+    repoRoot: projectRoot,
+    runsRoot,
+    autoReclaimCleanLease: false,
+  });
+  const ledger = TelemetryLedger.open(
+    join(baseDir, 'telemetry.db'),
+    join(baseDir, 'telemetry-runs'),
+  );
+  const adapter = createMockWorkerAdapter({
+    name: 'mock',
+    delayMs: 800,
+  });
+  const flow = makeFlow(
+    {
+      nodes: [
+        {
+          id: 'node-1',
+          role: 'executor',
+          pinned_model: 'mock/model',
+          max_retries: 0,
+          gate_cmd: 'true',
+        },
+      ],
+    },
+    { max_parallel_lanes: 1 },
+  );
+  const runner = createRunner({
+    flow,
+    projectRoot,
+    store,
+    ledger,
+    adapters: { mock: adapter },
+    resolveAdapter: () => 'mock',
+    gateCmd: 'true',
+    createLaneWorktree: false,
+    runsRoot,
+    runId,
+  });
+  store.upsertScope({
+    scope_id: 'scope-run-1',
+    cluster: 'node-1',
+    status: '=TODO',
+    paths_rw: ['src/a.ts'],
+  });
+  const handle = createSOrcheApp({
+    projectRoot,
+    store,
+    ledger,
+    runner,
+    workspaceRoot,
+    providerIds: ['mock'],
+    parallelEnabled: true,
+  });
+  const server = handle.start(0);
+  const port = (server as unknown as { port: number }).port;
+  return {
+    baseDir,
+    projectRoot,
+    workspaceRoot,
+    store,
+    ledger,
+    port,
+    baseUrl: `http://127.0.0.1:${port}`,
+    runner,
+    adapter,
+    handle,
     cleanup: () => {
       handle.stop();
       try {
@@ -1538,6 +1634,229 @@ describe('Hono + Bun WebSocket API server', () => {
         // ignore
       }
       rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  test('scope CRUD: create validates paths and DELETE protects =ACT scopes', async () => {
+    const env = createApiEnv();
+    try {
+      const createResponse = await fetch(`${env.baseUrl}/api/board/scopes`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          scope_id: 'scope-new',
+          cluster: 'core',
+          paths_rw: ['src/a.ts'],
+          paths_ro: ['tests/a.test.ts'],
+          depends_on: ['scope-1'],
+          exclusive_lock: true,
+          contract_change: false,
+        }),
+      });
+      expect(createResponse.status).toBe(201);
+      const created = (await createResponse.json()) as {
+        ok: boolean;
+        scope: {
+          scope_id: string;
+          status: string;
+          cluster: string;
+          paths_rw: string[];
+          paths_ro: string[];
+          exclusive_lock: boolean;
+        };
+        seq: number;
+      };
+      expect(created.ok).toBe(true);
+      expect(created.scope.scope_id).toBe('scope-new');
+      expect(created.scope.status).toBe('=TODO');
+      expect(created.scope.cluster).toBe('core');
+      expect(created.scope.paths_rw).toEqual(['src/a.ts']);
+      expect(created.scope.paths_ro).toEqual(['tests/a.test.ts']);
+      expect(created.scope.exclusive_lock).toBe(true);
+      expect(created.seq).toBeGreaterThan(0);
+
+      for (const badPath of ['../escape.txt', 'src/../../escape.ts', '/etc/passwd', 'C:\\secret.txt']) {
+        const badPathResponse = await fetch(`${env.baseUrl}/api/board/scopes`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            scope_id: 'scope-bad-path',
+            paths_rw: [badPath],
+          }),
+        });
+        expect(badPathResponse.status).toBe(400);
+      }
+      const badIdResponse = await fetch(`${env.baseUrl}/api/board/scopes`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          scope_id: '../bad-id',
+          paths_rw: ['src/a.ts'],
+        }),
+      });
+      expect(badIdResponse.status).toBe(400);
+
+      const deleteResponse = await fetch(
+        `${env.baseUrl}/api/board/scopes/scope-new`,
+        { method: 'DELETE' },
+      );
+      expect(deleteResponse.status).toBe(200);
+      const deleted = (await deleteResponse.json()) as {
+        ok: boolean;
+        scopeId: string;
+        seq: number;
+      };
+      expect(deleted.ok).toBe(true);
+      expect(deleted.scopeId).toBe('scope-new');
+      expect(deleted.seq).toBeGreaterThan(created.seq);
+      expect(env.store.getScope('scope-new')).toBeNull();
+
+      const deleteAgain = await fetch(
+        `${env.baseUrl}/api/board/scopes/scope-new`,
+        { method: 'DELETE' },
+      );
+      expect(deleteAgain.status).toBe(404);
+
+      env.store.upsertScope({ scope_id: 'scope-active', status: '=ACT' });
+      const overwriteActive = await fetch(`${env.baseUrl}/api/board/scopes`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          scope_id: 'scope-active',
+          paths_rw: ['src/active.ts'],
+        }),
+      });
+      expect(overwriteActive.status).toBe(409);
+      const overwriteActiveBody = (await overwriteActive.json()) as {
+        reason?: string;
+      };
+      expect(overwriteActiveBody.reason).toBe('active_scope');
+      expect(env.store.getScope('scope-active')?.status).toBe('=ACT');
+
+      const deleteActive = await fetch(
+        `${env.baseUrl}/api/board/scopes/scope-active`,
+        { method: 'DELETE' },
+      );
+      expect(deleteActive.status).toBe(409);
+      const deleteActiveBody = (await deleteActive.json()) as {
+        reason?: string;
+      };
+      expect(deleteActiveBody.reason).toBe('active_scope');
+      expect(env.store.getScope('scope-active')?.status).toBe('=ACT');
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test('run lifecycle: start 202, concurrent 409, status, live telemetry:event, abort', async () => {
+    const env = createRunApiEnv();
+    let client: ReturnType<typeof createWsClient> | undefined;
+    try {
+      client = createWsClient(`ws://127.0.0.1:${env.port}/ws/board`);
+      await client.opened;
+      await client.waitFor((message) => message.type === 'board:hello');
+
+      const startResponse = await fetch(`${env.baseUrl}/api/runs/start`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ runId: 'run-live-api' }),
+      });
+      expect(startResponse.status).toBe(202);
+      const started = (await startResponse.json()) as {
+        ok: boolean;
+        runId: string;
+        status: string;
+      };
+      expect(started).toEqual({
+        ok: true,
+        runId: 'run-live-api',
+        status: 'running',
+      });
+
+      const secondStart = await fetch(`${env.baseUrl}/api/runs/start`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(secondStart.status).toBe(409);
+
+      const statusResponse = await fetch(`${env.baseUrl}/api/runs/status`);
+      expect(statusResponse.status).toBe(200);
+      const status = (await statusResponse.json()) as {
+        status: string;
+        activeRunId: string | null;
+        startedAt: string | null;
+      };
+      expect(status.status).toBe('running');
+      expect(status.activeRunId).toBe('run-live-api');
+      expect(typeof status.startedAt).toBe('string');
+
+      const telemetryMessage = await client.waitFor(
+        (message) =>
+          message.type === 'telemetry:event' &&
+          (message.event as { run_id?: string } | undefined)?.run_id ===
+            'run-live-api',
+        3000,
+      );
+      const liveEvent = telemetryMessage.event as {
+        id: number;
+        seq: number;
+        run_id: string;
+        event_type: string;
+      };
+      expect(liveEvent.run_id).toBe('run-live-api');
+      expect(typeof liveEvent.id).toBe('number');
+      expect(liveEvent.seq).toBe(liveEvent.id);
+
+      const abortResponse = await fetch(`${env.baseUrl}/api/runs/abort`, {
+        method: 'POST',
+      });
+      expect(abortResponse.status).toBe(200);
+      const aborted = (await abortResponse.json()) as {
+        ok: boolean;
+        status: string;
+        runId?: string;
+      };
+      expect(aborted.ok).toBe(true);
+      expect(aborted.status).toBe('aborted');
+      expect(aborted.runId).toBe('run-live-api');
+
+      await client.waitFor(
+        (message) =>
+          message.type === 'run:status' &&
+          message.status === 'aborted' &&
+          message.lastResult !== undefined,
+        3000,
+      );
+      const finalStatusResponse = await fetch(
+        `${env.baseUrl}/api/runs/status`,
+      );
+      const finalStatus = (await finalStatusResponse.json()) as {
+        status: string;
+        activeRunId: string | null;
+      };
+      expect(finalStatus.status).toBe('aborted');
+      expect(finalStatus.activeRunId).toBeNull();
+
+      const eventsResponse = await fetch(
+        `${env.baseUrl}/api/runs/run-live-api/events?limit=10`,
+      );
+      expect(eventsResponse.status).toBe(200);
+      const eventsBody = (await eventsResponse.json()) as {
+        runId: string;
+        events: Array<{ id: number; run_id: string }>;
+      };
+      expect(eventsBody.runId).toBe('run-live-api');
+      expect(eventsBody.events.length).toBeGreaterThanOrEqual(1);
+      expect(eventsBody.events[0]?.run_id).toBe('run-live-api');
+
+      const invalidQuery = await fetch(
+        `${env.baseUrl}/api/runs/run-live-api/events?limit=0`,
+      );
+      expect(invalidQuery.status).toBe(400);
+    } finally {
+      if (client) await client.close();
+      env.cleanup();
     }
   });
 });
