@@ -1,0 +1,340 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { SharedRateLimiter } from '../apps/server/src/adapters/rate-limiter';
+import {
+  bootSOrcheServer,
+  loadProvidersFromEnv,
+  parseCliArgs,
+  type BootSOrcheServerResult,
+} from '../apps/server/src/index';
+
+const REPO_ROOT = resolve(import.meta.dir, '..');
+const ROADMAP_SENTINEL = 'ROADMAP_SECRET_SENTINEL_4D_NEVER_LEAK';
+
+interface TempProject {
+  baseDir: string;
+  projectRoot: string;
+}
+
+function copyIfPresent(sourceRoot: string, targetRoot: string, relPath: string): void {
+  const source = join(sourceRoot, relPath);
+  const target = join(targetRoot, relPath);
+  mkdirSync(dirname(target), { recursive: true });
+  if (existsSync(source)) {
+    writeFileSync(target, readFileSync(source, 'utf8'), 'utf8');
+  } else {
+    writeFileSync(target, `# ${relPath}\n`, 'utf8');
+  }
+}
+
+function createValidProjectFixture(options?: {
+  includeGovernanceFiles?: boolean;
+}): TempProject {
+  const baseDir = mkdtempSync('/tmp/sorche-entrypoint-');
+  const projectRoot = join(baseDir, 'project');
+  mkdirSync(projectRoot, { recursive: true });
+
+  const flowSource = join(REPO_ROOT, 'workspace', 'flows', 'flow.json');
+  const flowTarget = join(projectRoot, 'workspace', 'flows', 'flow.json');
+  mkdirSync(dirname(flowTarget), { recursive: true });
+  writeFileSync(flowTarget, readFileSync(flowSource, 'utf8'), 'utf8');
+
+  if (options?.includeGovernanceFiles !== false) {
+    copyIfPresent(
+      REPO_ROOT,
+      projectRoot,
+      'workspace/governance/AGENTS.md',
+    );
+    copyIfPresent(
+      REPO_ROOT,
+      projectRoot,
+      'workspace/governance/nodes/executor.AGENTS.md',
+    );
+    copyIfPresent(
+      REPO_ROOT,
+      projectRoot,
+      'workspace/governance/nodes/tester.AGENTS.md',
+    );
+    copyIfPresent(
+      REPO_ROOT,
+      projectRoot,
+      'workspace/governance/docs/PROGRESS.md',
+    );
+    const roadmapTarget = join(
+      projectRoot,
+      'workspace',
+      'governance',
+      'ROADMAP.md',
+    );
+    mkdirSync(dirname(roadmapTarget), { recursive: true });
+    writeFileSync(
+      roadmapTarget,
+      `# ROADMAP\n${ROADMAP_SENTINEL}\n`,
+      'utf8',
+    );
+  }
+
+  return { baseDir, projectRoot };
+}
+
+function cleanupTempProject(temp: TempProject | undefined): void {
+  if (!temp) return;
+  rmSync(temp.baseDir, { recursive: true, force: true });
+}
+
+function waitForWsHello(url: string, timeoutMs = 2000): Promise<{
+  ws: WebSocket;
+  hello: Record<string, unknown>;
+  close: () => Promise<void>;
+}> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const ws = new WebSocket(url);
+    const timer = setTimeout(() => {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+      rejectPromise(new Error('Timed out waiting for board:hello'));
+    }, timeoutMs);
+    ws.onerror = () => {
+      clearTimeout(timer);
+      rejectPromise(new Error('WebSocket connection failed'));
+    };
+    ws.onmessage = (event) => {
+      const raw =
+        typeof event.data === 'string'
+          ? event.data
+          : Buffer.from(event.data as ArrayBuffer).toString('utf8');
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed.type === 'board:hello') {
+        clearTimeout(timer);
+        ws.onmessage = null;
+        const close = (): Promise<void> =>
+          new Promise((resolveClose) => {
+            if (ws.readyState === WebSocket.CLOSED) {
+              resolveClose();
+              return;
+            }
+            const closeTimer = setTimeout(() => resolveClose(), 500);
+            ws.addEventListener(
+              'close',
+              () => {
+                clearTimeout(closeTimer);
+                resolveClose();
+              },
+              { once: true },
+            );
+            try {
+              ws.close();
+            } catch {
+              clearTimeout(closeTimer);
+              resolveClose();
+            }
+          });
+        resolvePromise({ ws, hello: parsed, close });
+      }
+    };
+  });
+}
+
+describe('Stage 4D entrypoint', () => {
+  test('loadProvidersFromEnv registers multiple sources with distinct rate limiters and redacts bad JSON', () => {
+    const env = {
+      OPENROUTER_API_KEY: 'sk-or-primary-secret',
+      OPENROUTER_API_KEY_2: 'sk-or-secondary-secret',
+      NVIDIA_API_KEY: 'nvapi-test-secret',
+      LLAMACPP_BASE_URL: 'http://127.0.0.1:8080/v1',
+      SORCHE_PROVIDERS_JSON: JSON.stringify({
+        custom_ep: {
+          baseUrl: 'https://custom.example/v1',
+          apiKey: 'custom-secret',
+        },
+      }),
+    };
+    const loaded = loadProvidersFromEnv(env, { laneStartStaggerMs: 25 });
+    expect(loaded.providerIds).toEqual(
+      expect.arrayContaining([
+        'openrouter',
+        'openrouter_2',
+        'nvidia',
+        'local_llamacpp',
+        'custom_ep',
+      ]),
+    );
+    expect(loaded.adapters.openai_compat).toBeDefined();
+    expect(loaded.adapters.opencode).toBeUndefined();
+    expect(loaded.providers.openrouter?.baseUrl).toBe(
+      'https://openrouter.ai/api/v1',
+    );
+    expect(loaded.providers.openrouter_2?.baseUrl).toBe(
+      'https://openrouter.ai/api/v1',
+    );
+    expect(loaded.providers.nvidia?.baseUrl).toBe(
+      'https://integrate.api.nvidia.com/v1',
+    );
+    expect(loaded.providers.local_llamacpp?.baseUrl).toBe(
+      'http://127.0.0.1:8080/v1',
+    );
+    expect(loaded.providers.custom_ep?.baseUrl).toBe(
+      'https://custom.example/v1',
+    );
+
+    const limiterInstances = loaded.providerIds.map(
+      (id) => loaded.rateLimiters[id],
+    );
+    for (const limiter of limiterInstances) {
+      expect(limiter).toBeInstanceOf(SharedRateLimiter);
+    }
+    expect(new Set(limiterInstances).size).toBe(loaded.providerIds.length);
+    expect(loaded.rateLimiters.openrouter).not.toBe(
+      loaded.rateLimiters.openrouter_2,
+    );
+    expect(loaded.providers.openrouter?.rateLimiter).toBe(
+      loaded.rateLimiters.openrouter,
+    );
+
+    const withOpencode = loadProvidersFromEnv({
+      ...env,
+      OPENCODE_SERVER_URL: 'http://127.0.0.1:4999',
+    });
+    expect(withOpencode.adapters.opencode).toBeDefined();
+    expect(withOpencode.opencodeBaseUrl).toBe('http://127.0.0.1:4999');
+    expect(() =>
+      loadProvidersFromEnv({ SORCHE_OPENCODE_URL: 'not-a-url' }),
+    ).toThrow('Invalid OpenCode server URL');
+    expect(() => parseCliArgs(['--unknown-flag'])).toThrow(
+      'Unknown CLI argument: --unknown-flag',
+    );
+
+    const leakedSecret = 'sk-manual-secret-key-987654321';
+    let malformedMessage = '';
+    try {
+      loadProvidersFromEnv({
+        SORCHE_PROVIDERS_JSON: `{"custom":{"baseUrl":"not-a-url","apiKey":"${leakedSecret}"`,
+      });
+    } catch (error) {
+      malformedMessage = error instanceof Error ? error.message : String(error);
+    }
+    expect(malformedMessage.length).toBeGreaterThan(0);
+    expect(malformedMessage).not.toContain(leakedSecret);
+    expect(malformedMessage).not.toContain('sk-');
+
+    let invalidConfigMessage = '';
+    try {
+      loadProvidersFromEnv({
+        SORCHE_PROVIDERS_JSON: JSON.stringify([
+          {
+            id: 'bad id',
+            baseUrl: 'https://example.com/v1',
+            apiKey: leakedSecret,
+          },
+        ]),
+      });
+    } catch (error) {
+      invalidConfigMessage =
+        error instanceof Error ? error.message : String(error);
+    }
+    expect(invalidConfigMessage.length).toBeGreaterThan(0);
+    expect(invalidConfigMessage).not.toContain(leakedSecret);
+    expect(invalidConfigMessage).not.toContain('sk-');
+  });
+
+  test('bootSOrcheServer boots on 127.0.0.1, serves API + WS, hides ROADMAP text and shuts down twice', async () => {
+    const temp = createValidProjectFixture();
+    let booted: BootSOrcheServerResult | undefined;
+    let wsHandle: Awaited<ReturnType<typeof waitForWsHello>> | undefined;
+    try {
+      booted = await bootSOrcheServer({
+        projectRoot: temp.projectRoot,
+        port: 0,
+        env: {},
+      });
+      expect(booted.url.startsWith('http://127.0.0.1:')).toBe(true);
+      expect(booted.wsUrl.startsWith('ws://127.0.0.1:')).toBe(true);
+      expect(booted.port).toBeGreaterThan(0);
+
+      const healthResponse = await fetch(`${booted.url}/api/health`);
+      expect(healthResponse.status).toBe(200);
+      const health = (await healthResponse.json()) as Record<string, unknown>;
+      expect(health.ok).toBe(true);
+      expect(health.version).toBe('1.8');
+
+      const preflightResponse = await fetch(
+        `${booted.url}/api/governance/preflight`,
+      );
+      expect(preflightResponse.status).toBe(200);
+      const preflight = (await preflightResponse.json()) as {
+        ok: boolean;
+      };
+      expect(preflight.ok).toBe(true);
+      const preflightRaw = JSON.stringify(preflight);
+      expect(preflightRaw).not.toContain(ROADMAP_SENTINEL);
+      expect(preflightRaw).not.toContain('ROADMAP_SECRET');
+
+      wsHandle = await waitForWsHello(booted.wsUrl);
+      expect(wsHandle.hello.type).toBe('board:hello');
+      expect(typeof wsHandle.hello.latestSeq).toBe('number');
+      await wsHandle.close();
+      wsHandle = undefined;
+
+      const runnerRun = await booted.runner.run();
+      expect(runnerRun.ok).toBe(true);
+      const preflightAgents = (
+        booted.runner as unknown as {
+          preflightAgents?: Record<string, string>;
+        }
+      ).preflightAgents;
+      expect(preflightAgents?.executor).toBeTruthy();
+
+      await booted.shutdown();
+      await booted.shutdown();
+      const closed = () => fetch(`${booted!.url}/api/health`);
+      await expect(closed()).rejects.toThrow();
+    } finally {
+      if (wsHandle) await wsHandle.close();
+      if (booted) await booted.shutdown();
+      cleanupTempProject(temp);
+    }
+  });
+
+  test('bootSOrcheServer fails loud on missing flow.json and on preflight failure without opening DB/port', async () => {
+    const missing = createValidProjectFixture();
+    try {
+      rmSync(join(missing.projectRoot, 'workspace', 'flows', 'flow.json'));
+      await expect(
+        bootSOrcheServer({
+          projectRoot: missing.projectRoot,
+          skipPreflight: true,
+          env: {},
+        }),
+      ).rejects.toThrow(/flow\.json not found/i);
+      expect(existsSync(join(missing.projectRoot, 'sorche.db'))).toBe(false);
+    } finally {
+      cleanupTempProject(missing);
+    }
+
+    const failing = createValidProjectFixture({
+      includeGovernanceFiles: false,
+    });
+    try {
+      await expect(
+        bootSOrcheServer({
+          projectRoot: failing.projectRoot,
+          env: {},
+        }),
+      ).rejects.toThrow(/Preflight failed/i);
+      expect(existsSync(join(failing.projectRoot, 'sorche.db'))).toBe(false);
+    } finally {
+      cleanupTempProject(failing);
+    }
+  });
+});
