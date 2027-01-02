@@ -101,6 +101,8 @@ export interface ProviderEndpointConfig {
   /** Direct key override (tests); takes precedence over `apiKeyEnv`. */
   apiKey?: string;
   extraHeaders?: Record<string, string>;
+  /** Header name used to carry the stable per-lane session id (e.g. OpenCode Go). */
+  sessionHeader?: string;
   cacheControlMode?: CacheControlMode;
   rateLimiter?: SharedRateLimiter;
 }
@@ -418,6 +420,13 @@ function asFiniteNonNegativeInt(value: unknown): number | undefined {
     return undefined;
   }
   return Math.trunc(value);
+}
+
+function asFiniteNonNegativeNumber(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+  return value;
 }
 
 function errorMessage(error: unknown): string {
@@ -1092,6 +1101,15 @@ export class OpenAICompatWorkerAdapter implements WorkerAdapter {
       estimatedCostUsd = breakdown.estimated_cost_usd;
       cacheHitRatio = breakdown.cache_hit_ratio;
     }
+    if (estimatedCostUsd === 0) {
+      const rawOpencode = asRecord(rawUsage.opencode);
+      const providerCost =
+        asFiniteNonNegativeNumber(rawOpencode?.list_cost) ??
+        asFiniteNonNegativeNumber(rawUsage.cost);
+      if (providerCost !== undefined) {
+        estimatedCostUsd = providerCost;
+      }
+    }
     return {
       prompt_tokens: promptTokens,
       cached_tokens: cachedTokens,
@@ -1164,7 +1182,7 @@ export class OpenAICompatWorkerAdapter implements WorkerAdapter {
     resolved: ResolvedProviderEndpoint,
     messages: ChatMessage[],
     signal: AbortSignal,
-    meta: { prefixHash: string; nodeId?: string },
+    meta: { prefixHash: string; nodeId?: string; sessionId: string },
   ): Promise<Record<string, unknown>> {
     const provider = resolved.provider;
     const url = `${provider.baseUrl.replace(/\/+$/, '')}/chat/completions`;
@@ -1173,6 +1191,14 @@ export class OpenAICompatWorkerAdapter implements WorkerAdapter {
       Accept: 'application/json',
       ...(provider.extraHeaders ?? {}),
     };
+    if (provider.sessionHeader) {
+      const overridden = Object.keys(provider.extraHeaders ?? {}).some(
+        (key) => key.toLowerCase() === provider.sessionHeader!.toLowerCase(),
+      );
+      if (!overridden) {
+        headers[provider.sessionHeader] = meta.sessionId;
+      }
+    }
     if (resolved.apiKey !== undefined) {
       headers.Authorization = `Bearer ${resolved.apiKey}`;
     }
@@ -1514,7 +1540,7 @@ export class OpenAICompatWorkerAdapter implements WorkerAdapter {
           resolved,
           messages,
           signal,
-          { prefixHash, nodeId: request.nodeId },
+          { prefixHash, nodeId: request.nodeId, sessionId: sessionKey },
         );
         const choices = Array.isArray(responseBody.choices)
           ? responseBody.choices

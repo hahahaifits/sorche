@@ -11,6 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 import { SharedRateLimiter } from '../apps/server/src/adapters/rate-limiter';
 import {
   bootSOrcheServer,
+  loadHostEnvFile,
   loadProvidersFromEnv,
   parseCliArgs,
   type BootSOrcheServerResult,
@@ -246,6 +247,126 @@ describe('Stage 4D entrypoint', () => {
     expect(invalidConfigMessage.length).toBeGreaterThan(0);
     expect(invalidConfigMessage).not.toContain(leakedSecret);
     expect(invalidConfigMessage).not.toContain('sk-');
+  });
+
+  test('loadProvidersFromEnv registers opencode-go with Go base URL, session header, and isolated rate limiter', () => {
+    const loaded = loadProvidersFromEnv({ OPENCODE_API_KEY: 'sk-test-go' });
+    expect(loaded.providerIds).toEqual(['opencode-go']);
+    const provider = loaded.providers['opencode-go'];
+    expect(provider?.baseUrl).toBe(
+      'https://opencode.ai/inference/go/openai/v1',
+    );
+    expect(provider?.apiKeyEnv).toBe('OPENCODE_API_KEY');
+    expect(provider?.sessionHeader).toBe('x-opencode-session');
+    expect(provider?.rateLimiter).toBeInstanceOf(SharedRateLimiter);
+    expect(provider?.rateLimiter).toBe(loaded.rateLimiters['opencode-go']);
+    expect(loaded.adapters.openai_compat).toBeDefined();
+
+    const pref = loadProvidersFromEnv({
+      OPENCODE_GO_API_KEY: 'sk-go-primary',
+      OPENCODE_API_KEY: 'sk-go-fallback',
+      OPENCODE_GO_API_KEY_2: 'sk-go-two',
+    });
+    expect(pref.providers['opencode-go']?.apiKeyEnv).toBe(
+      'OPENCODE_GO_API_KEY',
+    );
+    expect(pref.providers['opencode-go']?.apiKey).toBe('sk-go-primary');
+    expect(pref.providers['opencode-go_2']?.apiKeyEnv).toBe(
+      'OPENCODE_GO_API_KEY_2',
+    );
+    expect(pref.providers['opencode-go_2']?.sessionHeader).toBe(
+      'x-opencode-session',
+    );
+    expect(pref.rateLimiters['opencode-go']).not.toBe(
+      pref.rateLimiters['opencode-go_2'],
+    );
+
+    const custom = loadProvidersFromEnv({
+      SORCHE_PROVIDERS_JSON: JSON.stringify({
+        custom_go: {
+          baseUrl: 'https://custom.example/v1',
+          apiKey: 'sk-custom',
+          session_header: 'x-custom-session',
+        },
+      }),
+    });
+    expect(custom.providers.custom_go?.sessionHeader).toBe('x-custom-session');
+  });
+
+  test('loadHostEnvFile parses dotenv syntax, preserves baseEnv, and reads parent ../.env', () => {
+    const baseDir = mkdtempSync(join('/tmp', 'sorche-envfile-'));
+    try {
+      const envPath = join(baseDir, 'explicit.env');
+      writeFileSync(
+        envPath,
+        [
+          '# comment line',
+          '',
+          "export KEY='val'",
+          'KEY2="val2"',
+          'PLAIN=plain value',
+          'EXISTING=from-file',
+          'EMPTY_FROM_BASE=from-file',
+          'CRLF_KEY=crlf\r',
+        ].join('\n'),
+        'utf8',
+      );
+      const merged = loadHostEnvFile({
+        envFile: envPath,
+        baseEnv: {
+          EXISTING: 'from-base',
+          EMPTY_FROM_BASE: '',
+          SECRET_BASE: 'sk-base-secret',
+        },
+      });
+      expect(merged.KEY).toBe('val');
+      expect(merged.KEY2).toBe('val2');
+      expect(merged.PLAIN).toBe('plain value');
+      expect(merged.EXISTING).toBe('from-base');
+      expect(merged.EMPTY_FROM_BASE).toBe('from-file');
+      expect(merged.CRLF_KEY).toBe('crlf');
+      expect(merged.SECRET_BASE).toBe('sk-base-secret');
+
+      const repoRoot = join(baseDir, 'Project_Sorche');
+      mkdirSync(repoRoot, { recursive: true });
+      writeFileSync(join(baseDir, '.env'), 'PARENT_KEY=from-parent\n', 'utf8');
+      const parentPreserved = loadHostEnvFile({
+        sorcheRepoRoot: repoRoot,
+        baseEnv: { PARENT_KEY: 'already-set' },
+      });
+      expect(parentPreserved.PARENT_KEY).toBe('already-set');
+      const parentFresh = loadHostEnvFile({
+        sorcheRepoRoot: repoRoot,
+        baseEnv: {},
+      });
+      expect(parentFresh.PARENT_KEY).toBe('from-parent');
+    } finally {
+      rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  test('loadHostEnvFile fails loud on missing --env-file without leaking secrets', () => {
+    const missing = join('/tmp', `sorche-missing-env-${Date.now()}.env`);
+    const secret = 'sk-super-secret-value';
+    let message = '';
+    try {
+      loadHostEnvFile({
+        envFile: missing,
+        baseEnv: { OPENCODE_API_KEY: secret },
+      });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain('Env file not found');
+    expect(message).not.toContain(secret);
+  });
+
+  test('parseCliArgs parses --env-file flag', () => {
+    const args = parseCliArgs(['--env-file', '../.env']);
+    expect(args.envFile).toBe('../.env');
+    expect(() => parseCliArgs(['--env-file'])).toThrow(
+      '--env-file requires a path',
+    );
   });
 
   test('bootSOrcheServer boots on 127.0.0.1, serves API + WS, hides ROADMAP text and shuts down twice', async () => {

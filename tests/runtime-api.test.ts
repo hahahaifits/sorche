@@ -979,6 +979,81 @@ describe('Control plane runner', () => {
     }
   });
 
+  test('delivers activeScope RW paths and rendered PROGRESS active slice to adapter.runTurn', async () => {
+    const env = createRunnerEnv();
+    try {
+      mkdirSync(join(env.projectRoot, 'workspace/governance/docs'), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(env.projectRoot, 'workspace/governance/docs/PROGRESS.md'),
+        `# PROGRESS
+
+## Ringkasan
+
+- Bagian aktif: \`Active Task =ACT\`
+- Diperbarui: 2026-01-02T00:00:00Z
+- Terblokir: —
+- Gerbang tertunda: —
+
+## Resume Pointer
+
+- Run: \`run-active-slice\` | Mode eksekusi: branch | Worktree: \`workspace/worktrees/_integration\` | Commit: —
+- Gate terakhir: — (retry: 0/3)
+- Active cluster: —
+- Active error refs: —
+- Extension queue terkait: —
+- Next atomic action: —
+- Read budget (minimal): —
+
+### Active Task =ACT
+
+- Implement the active scope spec in Slot 2.
+`,
+        'utf8',
+      );
+      const flow = makeFlow({
+        governance: {
+          progress: {
+            enabled: true,
+            path: 'workspace/governance/docs/PROGRESS.md',
+          },
+        },
+      });
+      env.store.upsertScope({
+        scope_id: 'scope-1',
+        cluster: 'node-1',
+        status: '=TODO',
+        paths_rw: ['src/a.ts'],
+        paths_ro: ['tests/a.test.ts'],
+      });
+      const adapter = createMockWorkerAdapter({ name: 'mock' });
+      const runner = createRunner({
+        flow,
+        projectRoot: env.projectRoot,
+        store: env.store,
+        ledger: env.ledger,
+        adapters: { mock: adapter },
+        resolveAdapter: () => 'mock',
+        runsRoot: env.runsRoot,
+        runId: 'run-active-slice',
+      });
+      const result = await runner.run();
+      expect(result.ok).toBe(true);
+      expect(adapter.recordedRequests.length).toBe(1);
+      const request = adapter.recordedRequests[0]!;
+      expect(request.activeScope).toEqual(['src/a.ts']);
+      expect(request.cacheSafePrompt?.semiStatic).toContain(
+        'Implement the active scope spec in Slot 2.',
+      );
+      expect(request.prompt).toContain(
+        'Implement the active scope spec in Slot 2.',
+      );
+    } finally {
+      env.cleanup();
+    }
+  });
+
   test('discardQuarantinePatch skips symlinked subdirs and symlinked patch files', () => {
     const env = createRunnerEnv();
     try {

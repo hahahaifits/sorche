@@ -14,9 +14,11 @@
  */
 
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   rmSync,
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -28,6 +30,7 @@ import {
   type WorkerTurnResult,
 } from '../adapters/worker-adapter';
 import { runPreflight, type PreflightIssue } from '../governance/governance-loader';
+import { renderActiveContext } from '../governance/progress-sync';
 import {
   TELEMETRY_EVENT_TYPES,
   TelemetryLedger,
@@ -150,6 +153,7 @@ export interface RunnerDeps {
   gateSemaphore?: GateSemaphore;
   runsRoot?: string;
   tmpBaseDir?: string;
+  progressPath?: string;
   worktreeRoot?: string;
   workspaceRoot?: string;
   integrationBranch?: string;
@@ -408,6 +412,7 @@ export class Runner {
   private readonly adapters: Record<string, WorkerAdapter>;
   private readonly parallel: RunnerParallelConfig;
   private readonly runsRoot: string;
+  private readonly progressPath: string;
   private readonly tmpBaseDir: string;
   private readonly worktreeRoot: string;
   private readonly workspaceRoot: string;
@@ -458,6 +463,18 @@ export class Runner {
         : '.sorche';
     this.runsRoot = resolve(
       deps.runsRoot ?? resolve(this.projectRoot, this.sorcheDir, 'runs'),
+    );
+    const governanceConfig = this.flow.governance as
+      | { progress?: { path?: unknown } }
+      | undefined;
+    const configuredProgressPath =
+      typeof governanceConfig?.progress?.path === 'string' &&
+      governanceConfig.progress.path.trim() !== ''
+        ? governanceConfig.progress.path
+        : 'workspace/governance/docs/PROGRESS.md';
+    this.progressPath = resolve(
+      this.projectRoot,
+      deps.progressPath ?? configuredProgressPath,
     );
     this.tmpBaseDir = resolve(deps.tmpBaseDir ?? resolve(this.runsRoot, 'tmp'));
     this.worktreeRoot = resolve(
@@ -556,6 +573,18 @@ export class Runner {
       });
     }
     return true;
+  }
+
+  private renderProgressActiveSlice(): string {
+    try {
+      if (!existsSync(this.progressPath)) return '';
+      const markdown = readFileSync(this.progressPath, 'utf8');
+      return renderActiveContext(markdown).trim();
+    } catch {
+      // Missing/malformed active section must not abort the lane; Slot 2 is
+      // simply empty until governance produces a single =ACT section.
+      return '';
+    }
   }
 
   private resolvePricing(
@@ -1412,7 +1441,7 @@ export class Runner {
       const prompt = assembleCacheSafePrompt({
         role,
         agentsInstructions: this.preflightAgents[role] ?? '',
-        progressActiveSlice: '',
+        progressActiveSlice: this.renderProgressActiveSlice(),
         resumePointer: `scope_id: ${scope.scope_id}\ncluster: ${scope.cluster || '—'}`,
         activeClusterRegistry:
           scope.cluster !== ''
@@ -1495,6 +1524,7 @@ export class Runner {
           turnIndex: 0,
           scopeId,
           laneId: scopeId,
+          activeScope: scope.paths_rw,
           sessionId: lane.sessionId,
           env: lane.resources.env,
           lanePort: lane.resources.lanePort,

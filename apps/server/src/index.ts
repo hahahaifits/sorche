@@ -123,6 +123,7 @@ interface HostProviderInput {
   apiKeyEnv?: string;
   apiKey?: string;
   extraHeaders?: Record<string, string>;
+  sessionHeader?: string;
   cacheControlMode?: ProviderEndpointConfig['cacheControlMode'];
 }
 
@@ -143,6 +144,8 @@ const ProviderOverrideSchema = z.object({
   extraHeaders: z.record(z.string(), z.string()).optional(),
   extra_headers: z.record(z.string(), z.string()).optional(),
   headers: z.record(z.string(), z.string()).optional(),
+  sessionHeader: z.string().min(1).optional(),
+  session_header: z.string().min(1).optional(),
   cacheControlMode: z
     .enum(['anthropic_breakpoints', 'implicit', 'none'])
     .optional(),
@@ -162,6 +165,8 @@ interface FlatProviderInput {
   extraHeaders?: Record<string, string>;
   extra_headers?: Record<string, string>;
   headers?: Record<string, string>;
+  sessionHeader?: string;
+  session_header?: string;
   cacheControlMode?: ProviderEndpointConfig['cacheControlMode'];
 }
 
@@ -263,6 +268,7 @@ function parseProvidersOverride(
       (typeof apiKeyEnv === 'string' ? env[apiKeyEnv] : undefined);
     const extraHeaders =
       data.extraHeaders ?? data.extra_headers ?? data.headers;
+    const sessionHeader = data.sessionHeader ?? data.session_header;
     results.push({
       id,
       baseUrl: normalizeBaseUrl(baseUrlRaw),
@@ -272,6 +278,9 @@ function parseProvidersOverride(
         : {}),
       ...(extraHeaders && typeof extraHeaders === 'object'
         ? { extraHeaders: extraHeaders as Record<string, string> }
+        : {}),
+      ...(typeof sessionHeader === 'string' && sessionHeader.trim() !== ''
+        ? { sessionHeader: sessionHeader.trim() }
         : {}),
       ...(data.cacheControlMode !== undefined
         ? { cacheControlMode: data.cacheControlMode }
@@ -310,6 +319,31 @@ function collectHostProviders(env: HostEnv): HostProviderInput[] {
         apiKey: key.trim(),
       });
     }
+  }
+  const opencodeGoBaseUrl =
+    env.OPENCODE_GO_BASE_URL?.trim() ||
+    'https://opencode.ai/inference/go/openai/v1';
+  const addOpencodeGo = (id: string, envNames: string[]): void => {
+    const foundName = envNames.find((name) => {
+      const value = env[name];
+      return typeof value === 'string' && value.trim() !== '';
+    });
+    if (!foundName) return;
+    add({
+      id,
+      baseUrl: opencodeGoBaseUrl,
+      apiKeyEnv: foundName,
+      apiKey: env[foundName]!.trim(),
+      sessionHeader: 'x-opencode-session',
+    });
+  };
+  for (let index = 1; index <= 10; index++) {
+    const suffix = index === 1 ? '' : `_${index}`;
+    const id = index === 1 ? 'opencode-go' : `opencode-go_${index}`;
+    addOpencodeGo(id, [
+      `OPENCODE_GO_API_KEY${suffix}`,
+      `OPENCODE_API_KEY${suffix}`,
+    ]);
   }
   const deepseekKey = env.DEEPSEEK_API_KEY;
   if (deepseekKey && deepseekKey.trim() !== '') {
@@ -412,6 +446,7 @@ export function loadProvidersFromEnv(
       ...(input.apiKeyEnv ? { apiKeyEnv: input.apiKeyEnv } : {}),
       ...(input.apiKey !== undefined ? { apiKey: input.apiKey } : {}),
       ...(input.extraHeaders ? { extraHeaders: input.extraHeaders } : {}),
+      ...(input.sessionHeader ? { sessionHeader: input.sessionHeader } : {}),
       ...(input.cacheControlMode !== undefined
         ? { cacheControlMode: input.cacheControlMode }
         : {}),
@@ -810,11 +845,88 @@ export async function bootSOrcheServer(
   }
 }
 
+export interface LoadHostEnvFileOptions {
+  /** Explicit --env-file path; fails loud when missing. */
+  envFile?: string;
+  /** Current --project root (used to find its parent ../.env). */
+  projectRoot?: string;
+  /** SOrche repository root (used to find its parent ../.env). */
+  sorcheRepoRoot?: string;
+  /** Base environment (defaults to process.env); existing non-empty keys win. */
+  baseEnv?: HostEnv;
+}
+
+const SORCHE_REPO_ROOT = resolve(import.meta.dir, '../../..');
+
+/**
+ * Parse a dotenv-style file and merge it onto a base environment without
+ * overwriting existing non-empty keys. Value contents are never logged.
+ */
+export function loadHostEnvFile(
+  options: LoadHostEnvFileOptions = {},
+): HostEnv {
+  const baseEnv = options.baseEnv ?? (process.env as HostEnv);
+  const merged: HostEnv = { ...baseEnv };
+
+  const applyFile = (filePath: string): void => {
+    const content = readFileSync(filePath, 'utf8');
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.replace(/\r$/, '').trim();
+      if (line === '' || line.startsWith('#')) continue;
+      const withoutExport = line.startsWith('export ')
+        ? line.slice('export '.length).trimStart()
+        : line;
+      const eq = withoutExport.indexOf('=');
+      if (eq <= 0) continue;
+      const key = withoutExport.slice(0, eq).trim();
+      if (key === '') continue;
+      let value = withoutExport.slice(eq + 1).trim();
+      if (
+        value.length >= 2 &&
+        ((value.startsWith("'") && value.endsWith("'")) ||
+          (value.startsWith('"') && value.endsWith('"')))
+      ) {
+        value = value.slice(1, -1);
+      }
+      const existing = merged[key];
+      if (typeof existing === 'string' && existing.trim() !== '') continue;
+      merged[key] = value;
+    }
+  };
+
+  if (options.envFile !== undefined) {
+    const resolved = resolve(options.envFile);
+    if (!existsSync(resolved)) {
+      throw new Error(`Env file not found: ${resolved}`);
+    }
+    applyFile(resolved);
+    return merged;
+  }
+
+  const candidates: string[] = [];
+  const repoParentEnv = resolve(
+    options.sorcheRepoRoot ?? SORCHE_REPO_ROOT,
+    '../.env',
+  );
+  candidates.push(repoParentEnv);
+  if (options.projectRoot) {
+    const projectParentEnv = resolve(resolve(options.projectRoot), '../.env');
+    if (resolve(projectParentEnv) !== resolve(repoParentEnv)) {
+      candidates.push(projectParentEnv);
+    }
+  }
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) applyFile(candidate);
+  }
+  return merged;
+}
+
 export interface CliArgs {
   projectRoot: string;
   port?: number;
   hostname?: string;
   preflightOnly: boolean;
+  envFile?: string;
 }
 
 export function parseCliArgs(argv: string[]): CliArgs {
@@ -822,6 +934,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let port: number | undefined;
   let hostname: string | undefined;
   let preflightOnly = false;
+  let envFile: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--project') {
@@ -836,19 +949,28 @@ export function parseCliArgs(argv: string[]): CliArgs {
       const value = argv[++i];
       if (!value) throw new Error('--host requires an IP');
       hostname = value;
+    } else if (arg === '--env-file') {
+      const value = argv[++i];
+      if (!value) throw new Error('--env-file requires a path');
+      envFile = value;
     } else if (arg === '--preflight-only') {
       preflightOnly = true;
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`);
     }
   }
-  return { projectRoot, port, hostname, preflightOnly };
+  return { projectRoot, port, hostname, preflightOnly, envFile };
 }
 
 async function runCli(): Promise<void> {
-  const env = process.env as HostEnv;
+  let env = process.env as HostEnv;
   try {
     const args = parseCliArgs(process.argv.slice(2));
+    env = loadHostEnvFile({
+      ...(args.envFile !== undefined ? { envFile: args.envFile } : {}),
+      projectRoot: args.projectRoot,
+      baseEnv: env,
+    });
     if (args.preflightOnly) {
       const result = await runPreflight(args.projectRoot);
       const summary = {

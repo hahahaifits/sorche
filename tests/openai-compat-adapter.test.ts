@@ -293,6 +293,168 @@ describe('openai-compat-adapter', () => {
     }
   });
 
+  test('sends stable per-session x-opencode-session across tool turns and distinct across sessions', async () => {
+    const { base, worktreeRoot } = makeFixture();
+    try {
+      const prompts = {
+        A: assembleCacheSafePrompt({
+          role: 'executor',
+          agentsInstructions: '# AGENTS\nSESSION_MARKER_A',
+          progressActiveSlice: 'slice A',
+          resumePointer: 'pointer A',
+          handoff: 'handoff A',
+        }),
+        B: assembleCacheSafePrompt({
+          role: 'executor',
+          agentsInstructions: '# AGENTS\nSESSION_MARKER_B',
+          progressActiveSlice: 'slice B',
+          resumePointer: 'pointer B',
+          handoff: 'handoff B',
+        }),
+      };
+      const calls: Array<{ session: string; header: string | undefined }> = [];
+      const turnCounts = new Map<string, number>();
+      const fetcher = async (
+        _url: string,
+        init: { headers: Record<string, string>; body: string },
+      ): Promise<Response> => {
+        const body = JSON.parse(init.body) as {
+          messages: Array<Record<string, unknown>>;
+        };
+        const serialized = JSON.stringify(body.messages);
+        const session = serialized.includes('SESSION_MARKER_A')
+          ? 'A'
+          : serialized.includes('SESSION_MARKER_B')
+            ? 'B'
+            : 'unknown';
+        calls.push({
+          session,
+          header: init.headers['x-opencode-session'],
+        });
+        const count = (turnCounts.get(session) ?? 0) + 1;
+        turnCounts.set(session, count);
+        if (count === 1) {
+          return jsonResponse({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: 'Reading scoped source.',
+                  tool_calls: [
+                    {
+                      id: `call-${session}`,
+                      type: 'function',
+                      function: {
+                        name: 'read_file',
+                        arguments: JSON.stringify({ path: 'src/feature.ts' }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        }
+        return finalCompletion(`done-${session}`);
+      };
+      const adapter = createOpenAICompatAdapter({
+        providers: {
+          'opencode-go': {
+            id: 'opencode-go',
+            baseUrl: 'https://opencode.example/inference/go/openai/v1',
+            apiKey: 'sk-test-go',
+            sessionHeader: 'x-opencode-session',
+          },
+        },
+        sandboxConfig,
+        fetcher,
+        worktreeRoot,
+        activeScope: 'src',
+        role: 'executor',
+      });
+      try {
+        const [resA, resB] = await Promise.all([
+          adapter.runTurn({
+            runId: 'run-a',
+            sessionId: 'lane-session-a',
+            model: 'opencode-go/deepseek-v4.1-flash',
+            worktreePath: worktreeRoot,
+            role: 'executor',
+            cacheSafePrompt: prompts.A,
+          }),
+          adapter.runTurn({
+            runId: 'run-b',
+            sessionId: 'lane-session-b',
+            model: 'opencode-go/deepseek-v4.1-flash',
+            worktreePath: worktreeRoot,
+            role: 'executor',
+            cacheSafePrompt: prompts.B,
+          }),
+        ]);
+        expect(resA.ok).toBe(true);
+        expect(resB.ok).toBe(true);
+        const headersA = calls
+          .filter((call) => call.session === 'A')
+          .map((call) => call.header);
+        const headersB = calls
+          .filter((call) => call.session === 'B')
+          .map((call) => call.header);
+        expect(headersA.length).toBe(2);
+        expect(headersB.length).toBe(2);
+        expect(new Set(headersA)).toEqual(new Set(['lane-session-a']));
+        expect(new Set(headersB)).toEqual(new Set(['lane-session-b']));
+      } finally {
+        await adapter.close();
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test('uses OpenCode Go list_cost telemetry when local pricing is absent', async () => {
+    const { base, worktreeRoot } = makeFixture();
+    try {
+      const fetcher = async (): Promise<Response> =>
+        finalCompletion('done', {
+          prompt_tokens: 120,
+          completion_tokens: 30,
+          opencode: { list_cost: 0.012345 },
+          cost: 0.5,
+        });
+      const adapter = createOpenAICompatAdapter({
+        providers: {
+          'opencode-go': {
+            id: 'opencode-go',
+            baseUrl: 'https://opencode.example/inference/go/openai/v1',
+            apiKey: 'sk-test-go',
+          },
+        },
+        sandboxConfig,
+        fetcher,
+        worktreeRoot,
+        activeScope: 'src',
+        role: 'executor',
+      });
+      try {
+        const result = await adapter.runTurn({
+          runId: 'run-go-cost',
+          model: 'opencode-go/deepseek-v4.1-flash',
+          worktreePath: worktreeRoot,
+          role: 'executor',
+          cacheSafePrompt: makePrompt(),
+        });
+        expect(result.ok).toBe(true);
+        const usage = result.usage as Record<string, unknown>;
+        expect(usage.estimated_cost_usd).toBeCloseTo(0.012345, 10);
+        expect(usage.providerId).toBe('opencode-go');
+      } finally {
+        await adapter.close();
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   test('Retry-After 429 backoff + retry is isolated per provider limiter', async () => {
     const { base, worktreeRoot } = makeFixture();
     try {
