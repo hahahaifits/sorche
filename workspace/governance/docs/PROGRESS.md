@@ -11,12 +11,12 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 
 ## Resume Pointer (disinkronkan mesin)
 
-- Run: `—` | Mode eksekusi: sequential | Worktree: `main` | Commit: ee7ed8b
-- Gate terakhir: `PASS (exit 0)` — `bun test` (174 pass, 12 files) + root & web `typecheck` + `scripts/build-deb.sh` produced `dist/sorche_0.18.0_amd64.deb` (retry: 0/2)
+- Run: `—` | Mode eksekusi: sequential | Worktree: `main` | Commit: 2e57c83
+- Gate terakhir: `PASS (exit 0)` — `bun run typecheck` + `bun --cwd apps/web run typecheck` + `bun test` (182 Bun pass (12 files)) + `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` (4 Rust pass); `v0.19.0` desktop `.deb` (`dist/sorche_0.19.0_amd64.deb`) verified live on Linux Mint (SOrche Studio scope create/delete smoke + clean child Bun shutdown) (retry: 0/2)
 - Active cluster: `—` (belum ada registry)
 - Active error refs: `—`
 - Extension queue terkait: `—`
-- Next atomic action: Install `dist/sorche_0.18.0_amd64.deb` locally on Linux Mint and verify the global `sorche` CLI before starting optional mmdebstrap rootfs hardening.
+- Next atomic action: Start optional v0.20 hardening: minimal Debian rootfs via `mmdebstrap` inside `bwrap` worker mounts, plus live UI polish (pluralization and scope editor).
 - Read budget (minimal): `workspace/governance/docs/PROGRESS.md`, `workspace/flows/flow.json`, `apps/server/src/api/server.ts`, `apps/server/src/engine/runner.ts`, `apps/server/src/adapters/openai-compat-adapter.ts`, `apps/server/src/adapters/opencode-adapter.ts`.
 
 ## Keputusan terkunci (taktis)
@@ -76,5 +76,8 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 - [x] Scope cache-decay detection per lane/scope in TelemetryLedger so cold-start parallel lanes do not trigger false positives.
 
 ### Bagian 6: Post-Release & v0.19 Hardening =ACT
-- [ ] Local Debian .deb install verification on Linux Mint (sudo apt install ./dist/sorche_0.18.0_amd64.deb + global sorche CLI check).
-- [ ] Optional minimal Debian rootfs (mmdebstrap) inside bwrap worker mounts for host-binary isolation.
+- [x] Local Debian `.deb` install verification on Linux Mint (`dist/sorche_0.19.0_amd64.deb` installed; global `sorche` CLI and `SOrche Studio` desktop app checked).
+- [x] Stage 7A: interactive workspace/scope/run/telemetry APIs (`/api/workspace`, `/api/board/scopes`, run controls, live board + telemetry WS projection).
+- [x] Stage 7B: Tauri v2 native desktop studio app + interactive GUI + unified `v0.19.0` `.deb` bundle verified live on Linux Mint (scope create/delete smoke on canvas/sidebar/drawer; clean Rust shell child Bun shutdown).
+- [ ] Optional v0.20: minimal Debian rootfs via `mmdebstrap` inside `bwrap` worker mounts for host-binary isolation.
+- [ ] Optional v0.20: live UI polish (status count pluralization, inline scope editor).
