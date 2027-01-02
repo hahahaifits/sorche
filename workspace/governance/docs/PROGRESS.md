@@ -4,19 +4,19 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 
 ## Ringkasan
 
-- Bagian aktif: `Bagian 4: Core Engine, Parallel Control Plane & Frontend =ACT`
+- Bagian aktif: `Bagian 5: Packaging & v1.9 Hardening =ACT`
 - Diperbarui: 2027-01-02
 - Terblokir: tidak ada
 - Gerbang tertunda (`=BLK`): tidak ada
 
 ## Resume Pointer (disinkronkan mesin)
 
-- Run: `—` | Mode eksekusi: sequential | Worktree: `main` | Commit: 5265c5f
-- Gate terakhir: `PASS (exit 0)` — `bun test` (165 pass, 12 files) + root & web `typecheck` + `vite build` (retry: 0/2)
+- Run: `—` | Mode eksekusi: sequential | Worktree: `main` | Commit: 81c0356
+- Gate terakhir: `PASS (exit 0)` — `bun test` (172 pass, 12 files) + root & web `typecheck` + live smoke `$0.00302`, `83.07%` cache hit, `2/2` gates merged (retry: 0/2)
 - Active cluster: `—` (belum ada registry)
 - Active error refs: `—`
 - Extension queue terkait: `—`
-- Next atomic action: Run live E2E smoke test against a disposable /tmp repo with real provider credentials and verify live React Flow board updates, =BLK drawer actions, and telemetry panel.
+- Next atomic action: Branch stage/6-deb-package off main to serve apps/web/dist from Hono and package sorche as a .deb.
 - Read budget (minimal): `workspace/governance/docs/PROGRESS.md`, `workspace/flows/flow.json`, `apps/server/src/api/server.ts`, `apps/server/src/engine/runner.ts`, `apps/server/src/adapters/openai-compat-adapter.ts`, `apps/server/src/adapters/opencode-adapter.ts`.
 
 ## Keputusan terkunci (taktis)
@@ -61,11 +61,16 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 - [x] `fts-index.ts`: disposable SQLite FTS5 mirror (WAL, busy_timeout, readonly search)
 - [x] `io-lock.ts`: shared per-workspace FIFO lock + fsync atomic JSON writes
 
-### Bagian 4: Core Engine, Parallel Control Plane & Frontend =ACT
+### Bagian 4: Core Engine, Parallel Control Plane & Frontend =DONE
 - [x] Kontrak v1.7: `sandbox/path-policy.ts`, `sandbox/shell-sandbox.ts`, `engine/error-report.ts`, `engine/fallback-router.ts`
 - [x] Stage 4A: implementasi `sandbox/path-policy.ts`, `sandbox/shell-sandbox.ts`, `engine/error-report.ts` (bwrap driver, path policy, error report schema)
 - [x] 4B: `bootstrapper.ts`, `worktree.ts`, `gate.ts`, `router.ts`, `fallback-router.ts`, `handoff.ts`, `telemetry/event-ledger.ts`, `telemetry/pricing-cache.ts`, `adapters/rate-limiter.ts`, `adapters/worker-adapter.ts`
 - [x] 4C: `scope-store.ts`, `scope-scheduler.ts`, `merge-queue.ts`, `runner.ts`, `adapters/openai-compat-adapter.ts`, `adapters/opencode-adapter.ts`, `api/server.ts`
 - [x] 4D: `apps/server/src/index.ts` + `tests/entrypoint.test.ts` (server entrypoint + live smoke)
 - [x] 5: `apps/web/` React Flow + Zustand `board_seq` dashboard + `vite build`
-- [ ] Live E2E smoke verification (disposable /tmp repo + real provider turn + live browser dashboard inspection).
+- [x] Live E2E smoke verification (disposable /tmp repo + real provider turn + live browser dashboard inspection).
+
+### Bagian 5: Packaging & v1.9 Hardening =ACT
+- [ ] Serve built apps/web/dist statically from Hono on :4310 (single-port runtime).
+- [ ] Build Debian .deb installer package (scripts/build-deb.sh, /usr/bin/sorche, Depends: bubblewrap, git).
+- [ ] Scope cache-decay detection per lane/scope in TelemetryLedger so cold-start parallel lanes do not trigger false positives.
