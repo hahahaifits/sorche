@@ -11,12 +11,12 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 
 ## Resume Pointer (disinkronkan mesin)
 
-- Run: `—` | Mode eksekusi: sequential | Worktree: `main` | Commit: 3813ac2
-- Gate terakhir: `PASS (exit 0)` — `bun test` (148 pass, 10 files) + `bun run typecheck` (retry: 0/2)
+- Run: `—` | Mode eksekusi: sequential | Worktree: `main` | Commit: 5265c5f
+- Gate terakhir: `PASS (exit 0)` — `bun test` (165 pass, 12 files) + root & web `typecheck` + `vite build` (retry: 0/2)
 - Active cluster: `—` (belum ada registry)
 - Active error refs: `—`
 - Extension queue terkait: `—`
-- Next atomic action: Branch stage/4d-entrypoint off main to wire apps/server/src/index.ts + live /tmp smoke run, and stage/5-web-ui for the React Flow + Zustand board UI in apps/web/.
+- Next atomic action: Run live E2E smoke test against a disposable /tmp repo with real provider credentials and verify live React Flow board updates, =BLK drawer actions, and telemetry panel.
 - Read budget (minimal): `workspace/governance/docs/PROGRESS.md`, `workspace/flows/flow.json`, `apps/server/src/api/server.ts`, `apps/server/src/engine/runner.ts`, `apps/server/src/adapters/openai-compat-adapter.ts`, `apps/server/src/adapters/opencode-adapter.ts`.
 
 ## Keputusan terkunci (taktis)
@@ -66,5 +66,6 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 - [x] Stage 4A: implementasi `sandbox/path-policy.ts`, `sandbox/shell-sandbox.ts`, `engine/error-report.ts` (bwrap driver, path policy, error report schema)
 - [x] 4B: `bootstrapper.ts`, `worktree.ts`, `gate.ts`, `router.ts`, `fallback-router.ts`, `handoff.ts`, `telemetry/event-ledger.ts`, `telemetry/pricing-cache.ts`, `adapters/rate-limiter.ts`, `adapters/worker-adapter.ts`
 - [x] 4C: `scope-store.ts`, `scope-scheduler.ts`, `merge-queue.ts`, `runner.ts`, `adapters/openai-compat-adapter.ts`, `adapters/opencode-adapter.ts`, `api/server.ts`
-- [ ] 4D: `apps/server/src/index.ts` (server entrypoint + live smoke)
-- [ ] 5: `apps/web/` frontend (canvas, inspector, telemetry, knowledge, governance)
+- [x] 4D: `apps/server/src/index.ts` + `tests/entrypoint.test.ts` (server entrypoint + live smoke)
+- [x] 5: `apps/web/` React Flow + Zustand `board_seq` dashboard + `vite build`
+- [ ] Live E2E smoke verification (disposable /tmp repo + real provider turn + live browser dashboard inspection).
