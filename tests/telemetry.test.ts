@@ -518,6 +518,52 @@ describe('event-ledger', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('cache decay is scoped per parallel lane instead of comparing interleaved events', () => {
+    const root = makeTempDir('sorche-telemetry-lanes-');
+    try {
+      const ledger = TelemetryLedger.open(
+        join(root, 'sorche.db'),
+        join(root, 'runs'),
+      );
+      try {
+        // Interleaved lanes sharing the same node adapter:
+        // Lane A stays warm (90% -> 92%) while Lane B cold-starts (0% -> 85%).
+        const recordLaneUsage = (
+          runId: string,
+          scopeId: string,
+          cachedTokens: number,
+        ): void => {
+          ledger.recordEvent({
+            run_id: runId,
+            scope_id: scopeId,
+            node_id: 'executor',
+            event_type: 'usage',
+            prompt_tokens: 100,
+            cached_tokens: cachedTokens,
+          });
+        };
+        recordLaneUsage('run-lanes', 'lane-a', 90);
+        recordLaneUsage('run-lanes', 'lane-b', 0);
+        recordLaneUsage('run-lanes', 'lane-a', 92);
+        recordLaneUsage('run-lanes', 'lane-b', 85);
+        expect(ledger.summarizeRun('run-lanes').cacheDecayDetected).toBe(
+          false,
+        );
+
+        // A genuine intra-lane drop still flags decay.
+        recordLaneUsage('run-lane-drop', 'lane-a', 90);
+        recordLaneUsage('run-lane-drop', 'lane-a', 20);
+        expect(ledger.summarizeRun('run-lane-drop').cacheDecayDetected).toBe(
+          true,
+        );
+      } finally {
+        ledger.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('rate-limiter', () => {

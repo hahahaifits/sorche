@@ -43,6 +43,7 @@ import { TelemetryLedger } from './telemetry/event-ledger';
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 4310;
 const DEFAULT_OPENCODE_URL = 'http://127.0.0.1:4096';
+const SORCHE_REPO_ROOT = resolve(import.meta.dir, '../../..');
 
 type SandboxConfig = Parameters<typeof createOpenAICompatAdapter>[0]['sandboxConfig'];
 
@@ -101,6 +102,8 @@ export interface BootSOrcheServerOptions {
   fetcher?: LoadProvidersOptions['fetcher'];
   maxBoardEvents?: number;
   runId?: string;
+  /** Built web UI directory to serve on the same port (optional). */
+  staticDir?: string;
 }
 
 export interface BootSOrcheServerResult {
@@ -764,6 +767,20 @@ export async function bootSOrcheServer(
       throw new Error(`Invalid port: ${String(port)}`);
     }
 
+    const envStaticDir =
+      env.SORCHE_WEB_DIST && env.SORCHE_WEB_DIST.trim() !== ''
+        ? env.SORCHE_WEB_DIST.trim()
+        : undefined;
+    const repoStaticDir = resolve(SORCHE_REPO_ROOT, 'apps/web/dist');
+    const staticDir =
+      options.staticDir !== undefined
+        ? resolve(options.staticDir)
+        : envStaticDir !== undefined
+          ? resolve(envStaticDir)
+          : existsSync(resolve(repoStaticDir, 'index.html'))
+            ? repoStaticDir
+            : undefined;
+
     apiHandle = createSOrcheApp({
       projectRoot,
       store,
@@ -774,6 +791,7 @@ export async function bootSOrcheServer(
       parallelEnabled: flow.parallel.enabled,
       hostname,
       port,
+      ...(staticDir !== undefined ? { staticDir } : {}),
       ...(options.maxBoardEvents !== undefined
         ? { maxBoardEvents: options.maxBoardEvents }
         : {}),
@@ -855,8 +873,6 @@ export interface LoadHostEnvFileOptions {
   /** Base environment (defaults to process.env); existing non-empty keys win. */
   baseEnv?: HostEnv;
 }
-
-const SORCHE_REPO_ROOT = resolve(import.meta.dir, '../../..');
 
 /**
  * Parse a dotenv-style file and merge it onto a base environment without

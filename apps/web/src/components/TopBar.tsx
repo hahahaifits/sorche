@@ -74,7 +74,7 @@ export function TopBar() {
             SOrche Control Plane
           </div>
           <div className="font-mono text-[10px] text-zinc-500">
-            v{health?.version ?? '1.8'}
+            v{health?.version ?? '0.18.0'}
           </div>
         </div>
       </div>

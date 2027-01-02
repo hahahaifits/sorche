@@ -387,7 +387,7 @@ describe('Stage 4D entrypoint', () => {
       expect(healthResponse.status).toBe(200);
       const health = (await healthResponse.json()) as Record<string, unknown>;
       expect(health.ok).toBe(true);
-      expect(health.version).toBe('1.8');
+      expect(health.version).toBe('0.18.0');
 
       const preflightResponse = await fetch(
         `${booted.url}/api/governance/preflight`,

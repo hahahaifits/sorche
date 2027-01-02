@@ -12,7 +12,8 @@
 import { Hono } from 'hono';
 import { createBunWebSocket } from 'hono/bun';
 import type { WSContext } from 'hono/ws';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { extname, resolve } from 'node:path';
 import { z } from 'zod';
 import { approveBootstrap } from '../bootstrap/bootstrapper';
 import {
@@ -42,6 +43,8 @@ export interface SOrcheApiDeps {
   hostname?: string;
   port?: number;
   maxBoardEvents?: number;
+  /** Built web UI directory to serve on the same port (optional). */
+  staticDir?: string;
 }
 
 export interface SOrcheApiHandle {
@@ -127,6 +130,27 @@ function jsonError(c: { json: (body: unknown, status: number) => Response }, sta
   return c.json({ error: message }, status);
 }
 
+const STATIC_CONTENT_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.txt': 'text/plain; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+};
+
+function staticContentType(pathname: string): string {
+  return (
+    STATIC_CONTENT_TYPES[extname(pathname).toLowerCase()] ??
+    'application/octet-stream'
+  );
+}
+
 export function createSOrcheApp(deps: SOrcheApiDeps): SOrcheApiHandle {
   const app = new Hono();
   const { upgradeWebSocket, websocket } = createBunWebSocket();
@@ -137,6 +161,17 @@ export function createSOrcheApp(deps: SOrcheApiDeps): SOrcheApiHandle {
     deps.workspaceRoot ??
       resolve(projectRoot, deps.sorcheDir ?? 'workspace'),
   );
+  let staticRoot: string | undefined;
+  if (deps.staticDir) {
+    const candidate = resolve(deps.staticDir);
+    try {
+      if (existsSync(candidate) && statSync(candidate).isDirectory()) {
+        staticRoot = candidate;
+      }
+    } catch {
+      staticRoot = undefined;
+    }
+  }
 
   const clients = new Set<WSContext>();
   let server: Bun.Server<unknown> | null = null;
@@ -183,7 +218,7 @@ export function createSOrcheApp(deps: SOrcheApiDeps): SOrcheApiHandle {
       false;
     return c.json({
       ok: true,
-      version: '1.8',
+      version: '0.18.0',
       parallelEnabled,
       activeLanes,
     });
@@ -387,6 +422,113 @@ export function createSOrcheApp(deps: SOrcheApiDeps): SOrcheApiHandle {
       },
     })),
   );
+
+  const serveStaticResponse = (
+    c: { req: { method: string } },
+    filePath: string,
+    requestPath: string,
+    isIndex: boolean,
+  ): Response | null => {
+    try {
+      const stat = statSync(filePath);
+      if (!stat.isFile()) return null;
+      const data = readFileSync(filePath);
+      const isHead = c.req.method === 'HEAD';
+      const cacheControl = isIndex
+        ? 'no-cache'
+        : requestPath.startsWith('/assets/')
+          ? 'public, max-age=31536000, immutable'
+          : 'no-cache';
+      return new Response(isHead ? null : new Uint8Array(data), {
+        status: 200,
+        headers: {
+          'content-type': staticContentType(
+            isIndex ? 'index.html' : requestPath,
+          ),
+          'content-length': String(data.byteLength),
+          'cache-control': cacheControl,
+        },
+      });
+    } catch {
+      return null;
+    }
+  };
+
+  const serveStaticIndex = (
+    c: { req: { method: string } },
+  ): Response | null => {
+    if (!staticRoot) return null;
+    try {
+      const indexPath = resolveContainedPath(staticRoot, 'index.html', {
+        mustExist: true,
+      });
+      return serveStaticResponse(c, indexPath, '/index.html', true);
+    } catch {
+      return null;
+    }
+  };
+
+  app.on(['GET', 'HEAD'], '*', (c) => {
+    const rawPath = new URL(c.req.url).pathname;
+    if (
+      rawPath === '/api' ||
+      rawPath.startsWith('/api/') ||
+      rawPath === '/ws' ||
+      rawPath.startsWith('/ws/')
+    ) {
+      return jsonError(c, 404, 'Not Found');
+    }
+    if (!staticRoot) return jsonError(c, 404, 'Not Found');
+
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(rawPath);
+    } catch {
+      return jsonError(c, 400, 'Bad Request');
+    }
+    if (
+      decodedPath.includes('\0') ||
+      decodedPath.includes('\\') ||
+      decodedPath.split('/').some((segment) => segment === '..')
+    ) {
+      return jsonError(c, 400, 'Bad Request');
+    }
+
+    const relativePath = decodedPath.replace(/^\/+/, '');
+    if (relativePath === '') {
+      return serveStaticIndex(c) ?? jsonError(c, 404, 'Not Found');
+    }
+
+    let candidatePath: string;
+    try {
+      candidatePath = resolveContainedPath(staticRoot, relativePath);
+    } catch {
+      return jsonError(c, 400, 'Bad Request');
+    }
+
+    if (existsSync(candidatePath)) {
+      try {
+        if (statSync(candidatePath).isFile()) {
+          const response = serveStaticResponse(
+            c,
+            candidatePath,
+            `/${relativePath}`,
+            false,
+          );
+          if (response) return response;
+        }
+      } catch {
+        // fall through to SPA fallback / 404
+      }
+    }
+
+    const lastSegment = relativePath.split('/').pop() ?? '';
+    if (!lastSegment.includes('.') || decodedPath.endsWith('/')) {
+      const indexResponse = serveStaticIndex(c);
+      if (indexResponse) return indexResponse;
+    }
+    return jsonError(c, 404, 'Not Found');
+  });
 
   const start = (
     port: number = deps.port ?? 0,

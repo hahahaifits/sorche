@@ -517,12 +517,15 @@ export class TelemetryLedger {
         toolFootprint[row.event_type]++;
       } else if (row.event_type === 'usage') {
         const ratio = Math.min(1, normalizeNonNegative(row.cache_hit_ratio));
-        const decayKey = String(
-          payload.prefix_hash ??
-            payload.static_prefix_hash ??
-            row.node_id ??
-            '__default__',
-        );
+        // Group warmth by lane first (scope/node) so interleaved usage events
+        // from parallel lanes never look like decay of each other; still track
+        // distinct cache prefixes within a lane when present.
+        const laneKey = row.scope_id ?? row.node_id ?? '__default__';
+        const prefixKey = payload.prefix_hash ?? payload.static_prefix_hash;
+        const decayKey =
+          prefixKey !== undefined
+            ? `${laneKey}::${String(prefixKey)}`
+            : laneKey;
         if (warmedCacheKeys.has(decayKey) && ratio < dropFloor) {
           cacheDecayDetected = true;
         }

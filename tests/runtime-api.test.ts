@@ -1222,7 +1222,7 @@ describe('Hono + Bun WebSocket API server', () => {
       expect(healthResponse.status).toBe(200);
       const health = (await healthResponse.json()) as Record<string, unknown>;
       expect(health.ok).toBe(true);
-      expect(health.version).toBe('1.8');
+      expect(health.version).toBe('0.18.0');
       expect(health.parallelEnabled).toBe(true);
       expect(health.activeLanes).toBe(0);
 
@@ -1433,6 +1433,111 @@ describe('Hono + Bun WebSocket API server', () => {
     } finally {
       if (client) await client.close();
       env.cleanup();
+    }
+  });
+
+  test('single-port static UI: index/SPA fallback, assets, traversal blocked, API 404 stays JSON', async () => {
+    const baseDir = mkdtempSync('/tmp/sorche-runtime-static-');
+    const projectRoot = join(baseDir, 'repo');
+    const staticDir = join(baseDir, 'dist');
+    mkdirSync(join(staticDir, 'assets'), { recursive: true });
+    mkdirSync(join(projectRoot, '.sorche'), { recursive: true });
+    writeFileSync(
+      join(staticDir, 'index.html'),
+      '<!doctype html><div id="sorche-root">SOrche UI</div>\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(staticDir, 'assets', 'app.js'),
+      'console.log("sorche-ui");\n',
+      'utf8',
+    );
+    writeFileSync(join(baseDir, 'secret.txt'), 'TOP-SECRET\n', 'utf8');
+    symlinkSync(
+      join(baseDir, 'secret.txt'),
+      join(staticDir, 'assets', 'escape.txt'),
+      'file',
+    );
+    const store = new ScopeStore({
+      dbPath: join(baseDir, 'board.db'),
+      repoRoot: projectRoot,
+      runsRoot: join(baseDir, 'runs'),
+      autoReclaimCleanLease: false,
+    });
+    const ledger = TelemetryLedger.open(
+      join(baseDir, 'telemetry.db'),
+      join(baseDir, 'telemetry-runs'),
+    );
+    const handle = createSOrcheApp({
+      projectRoot,
+      store,
+      ledger,
+      staticDir,
+    });
+    const server = handle.start(0);
+    const port = (server as unknown as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const rootResponse = await fetch(`${baseUrl}/`);
+      expect(rootResponse.status).toBe(200);
+      expect(rootResponse.headers.get('content-type')).toContain('text/html');
+      expect(rootResponse.headers.get('cache-control')).toBe('no-cache');
+      expect(await rootResponse.text()).toContain('SOrche UI');
+
+      const spaResponse = await fetch(`${baseUrl}/scopes/scope-1`);
+      expect(spaResponse.status).toBe(200);
+      expect(spaResponse.headers.get('content-type')).toContain('text/html');
+      expect(await spaResponse.text()).toContain('SOrche UI');
+
+      const assetResponse = await fetch(`${baseUrl}/assets/app.js`);
+      expect(assetResponse.status).toBe(200);
+      expect(assetResponse.headers.get('content-type')).toContain(
+        'javascript',
+      );
+      expect(assetResponse.headers.get('cache-control')).toBe(
+        'public, max-age=31536000, immutable',
+      );
+      expect(await assetResponse.text()).toContain('sorche-ui');
+
+      const headResponse = await fetch(`${baseUrl}/assets/app.js`, {
+        method: 'HEAD',
+      });
+      expect(headResponse.status).toBe(200);
+      expect(await headResponse.text()).toBe('');
+
+      const encodedTraversal = await fetch(
+        `${baseUrl}/assets/%2e%2e/%2e%2e/secret.txt`,
+      );
+      expect([400, 404]).toContain(encodedTraversal.status);
+      expect(await encodedTraversal.text()).not.toContain('TOP-SECRET');
+
+      const dotTraversal = await fetch(`${baseUrl}/../secret.txt`);
+      expect([400, 404]).toContain(dotTraversal.status);
+      expect(await dotTraversal.text()).not.toContain('TOP-SECRET');
+
+      const symlinkEscape = await fetch(`${baseUrl}/assets/escape.txt`);
+      expect([400, 404]).toContain(symlinkEscape.status);
+      expect(await symlinkEscape.text()).not.toContain('TOP-SECRET');
+
+      const apiNotFound = await fetch(`${baseUrl}/api/does-not-exist`);
+      expect(apiNotFound.status).toBe(404);
+      expect(apiNotFound.headers.get('content-type')).toContain(
+        'application/json',
+      );
+      expect(await apiNotFound.json()).toEqual({ error: 'Not Found' });
+    } finally {
+      handle.stop();
+      try {
+        store.close();
+      } catch {
+        // ignore
+      }
+      try {
+        ledger.close();
+      } catch {
+        // ignore
+      }
+      rmSync(baseDir, { recursive: true, force: true });
     }
   });
 });
