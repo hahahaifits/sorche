@@ -4,19 +4,19 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 
 ## Ringkasan
 
-- Bagian aktif: `Bagian 5: Packaging & v1.9 Hardening =ACT`
+- Bagian aktif: `Bagian 6: Post-Release & v0.19 Hardening =ACT`
 - Diperbarui: 2027-01-02
 - Terblokir: tidak ada
 - Gerbang tertunda (`=BLK`): tidak ada
 
 ## Resume Pointer (disinkronkan mesin)
 
-- Run: `—` | Mode eksekusi: sequential | Worktree: `main` | Commit: 81c0356
-- Gate terakhir: `PASS (exit 0)` — `bun test` (172 pass, 12 files) + root & web `typecheck` + live smoke `$0.00302`, `83.07%` cache hit, `2/2` gates merged (retry: 0/2)
+- Run: `—` | Mode eksekusi: sequential | Worktree: `main` | Commit: ee7ed8b
+- Gate terakhir: `PASS (exit 0)` — `bun test` (174 pass, 12 files) + root & web `typecheck` + `scripts/build-deb.sh` produced `dist/sorche_0.18.0_amd64.deb` (retry: 0/2)
 - Active cluster: `—` (belum ada registry)
 - Active error refs: `—`
 - Extension queue terkait: `—`
-- Next atomic action: Branch stage/6-deb-package off main to serve apps/web/dist from Hono and package sorche as a .deb.
+- Next atomic action: Install `dist/sorche_0.18.0_amd64.deb` locally on Linux Mint and verify the global `sorche` CLI before starting optional mmdebstrap rootfs hardening.
 - Read budget (minimal): `workspace/governance/docs/PROGRESS.md`, `workspace/flows/flow.json`, `apps/server/src/api/server.ts`, `apps/server/src/engine/runner.ts`, `apps/server/src/adapters/openai-compat-adapter.ts`, `apps/server/src/adapters/opencode-adapter.ts`.
 
 ## Keputusan terkunci (taktis)
@@ -70,7 +70,11 @@ Legenda: `=ACT` aktif (hanya satu) · `=DONE` selesai · `=TODO` belum · `=BLK`
 - [x] 5: `apps/web/` React Flow + Zustand `board_seq` dashboard + `vite build`
 - [x] Live E2E smoke verification (disposable /tmp repo + real provider turn + live browser dashboard inspection).
 
-### Bagian 5: Packaging & v1.9 Hardening =ACT
-- [ ] Serve built apps/web/dist statically from Hono on :4310 (single-port runtime).
-- [ ] Build Debian .deb installer package (scripts/build-deb.sh, /usr/bin/sorche, Depends: bubblewrap, git).
-- [ ] Scope cache-decay detection per lane/scope in TelemetryLedger so cold-start parallel lanes do not trigger false positives.
+### Bagian 5: Packaging & v1.9 Hardening =DONE
+- [x] Serve built apps/web/dist statically from Hono on :4310 (single-port runtime).
+- [x] Build Debian .deb installer package (scripts/build-deb.sh, /usr/bin/sorche, Depends: bubblewrap, git).
+- [x] Scope cache-decay detection per lane/scope in TelemetryLedger so cold-start parallel lanes do not trigger false positives.
+
+### Bagian 6: Post-Release & v0.19 Hardening =ACT
+- [ ] Local Debian .deb install verification on Linux Mint (sudo apt install ./dist/sorche_0.18.0_amd64.deb + global sorche CLI check).
+- [ ] Optional minimal Debian rootfs (mmdebstrap) inside bwrap worker mounts for host-binary isolation.
