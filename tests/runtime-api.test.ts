@@ -1318,7 +1318,7 @@ describe('Hono + Bun WebSocket API server', () => {
       expect(healthResponse.status).toBe(200);
       const health = (await healthResponse.json()) as Record<string, unknown>;
       expect(health.ok).toBe(true);
-      expect(health.version).toBe('0.18.0');
+      expect(health.version).toBe('0.19.0');
       expect(health.parallelEnabled).toBe(true);
       expect(health.activeLanes).toBe(0);
 

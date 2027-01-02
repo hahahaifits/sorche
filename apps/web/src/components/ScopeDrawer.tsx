@@ -1,7 +1,10 @@
-import type { ReactNode } from 'react';
-import { useBoardStore, type ScopeAction } from '../store/board-store';
+import { useEffect, useState, type ReactNode } from 'react';
+import {
+  useBoardStore,
+  type ScopeAction,
+} from '../store/board-store';
 
-const actionButtons: Array<{
+const blockedActionButtons: Array<{
   action: ScopeAction;
   label: string;
   tone: string;
@@ -21,11 +24,6 @@ const actionButtons: Array<{
     label: 'Re-route to Planner',
     tone: 'border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20',
   },
-  {
-    action: 'pause',
-    label: 'Pause Run',
-    tone: 'border-zinc-600 bg-zinc-800/80 text-zinc-200 hover:bg-zinc-700',
-  },
 ];
 
 const subReasonHints: Record<string, string> = {
@@ -41,21 +39,39 @@ const subReasonHints: Record<string, string> = {
     'Waiting on a human approval queue. Approve & unblock when reviewed.',
 };
 
-function ChipList({ items }: { items: string[] }) {
+function ChipList({
+  items,
+  onSelect,
+}: {
+  items: string[];
+  onSelect?: (item: string) => void;
+}) {
   if (items.length === 0) {
     return <span className="font-mono text-[11px] text-zinc-600">—</span>;
   }
   return (
     <div className="flex flex-wrap gap-1">
-      {items.map((item) => (
-        <span
-          key={item}
-          className="max-w-full truncate rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
-          title={item}
-        >
-          {item}
-        </span>
-      ))}
+      {items.map((item) =>
+        onSelect ? (
+          <button
+            key={item}
+            type="button"
+            onClick={() => onSelect(item)}
+            title={`Jump to ${item}`}
+            className="max-w-full truncate rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-200 transition-colors hover:border-sky-400/60 hover:bg-sky-500/20"
+          >
+            {item}
+          </button>
+        ) : (
+          <span
+            key={item}
+            className="max-w-full truncate rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
+            title={item}
+          >
+            {item}
+          </span>
+        ),
+      )}
     </div>
   );
 }
@@ -77,24 +93,40 @@ function Field({
   );
 }
 
+function formatActivityTime(value: string): string {
+  if (!value) return '—';
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return value;
+  return parsed.toLocaleTimeString('en-GB', { hour12: false });
+}
+
 export function ScopeDrawer() {
   const selectedScopeId = useBoardStore((state) => state.selectedScopeId);
+  const scopesById = useBoardStore((state) => state.scopesById);
   const scope = useBoardStore((state) =>
     state.selectedScopeId ? state.scopesById[state.selectedScopeId] : undefined,
   );
+  const activityEvents = useBoardStore((state) => state.activityEvents);
   const actionPending = useBoardStore((state) => state.actionPending);
   const lastError = useBoardStore((state) => state.lastError);
   const dispatchScopeAction = useBoardStore(
     (state) => state.dispatchScopeAction,
   );
+  const deleteScope = useBoardStore((state) => state.deleteScope);
   const setSelectedScopeId = useBoardStore(
     (state) => state.setSelectedScopeId,
   );
   const clearLastError = useBoardStore((state) => state.clearLastError);
+  const [deleteArmed, setDeleteArmed] = useState(false);
+
+  useEffect(() => {
+    setDeleteArmed(false);
+  }, [selectedScopeId]);
 
   if (!selectedScopeId) return null;
 
   const close = (): void => {
+    setDeleteArmed(false);
     setSelectedScopeId(null);
     clearLastError();
   };
@@ -122,6 +154,11 @@ export function ScopeDrawer() {
   }
 
   const hint = subReasonHints[scope.sub_reason];
+  const scopedActivity = activityEvents
+    .filter((event) => event.scope_id === scope.scope_id)
+    .slice(-8)
+    .reverse();
+  const deleteDisabled = scope.status === '=ACT' || actionPending;
 
   return (
     <aside className="fixed right-0 top-0 z-40 flex h-full w-[400px] flex-col border-l border-zinc-800 bg-zinc-950/95 shadow-2xl backdrop-blur">
@@ -191,10 +228,20 @@ export function ScopeDrawer() {
             <ChipList items={scope.paths_ro} />
           </Field>
           <Field label="depends_on">
-            <ChipList items={scope.depends_on} />
+            <ChipList
+              items={scope.depends_on}
+              onSelect={(scopeId) => {
+                if (scopesById[scopeId]) setSelectedScopeId(scopeId);
+              }}
+            />
           </Field>
           <Field label="blocked_by">
-            <ChipList items={scope.blocked_by} />
+            <ChipList
+              items={scope.blocked_by}
+              onSelect={(scopeId) => {
+                if (scopesById[scopeId]) setSelectedScopeId(scopeId);
+              }}
+            />
           </Field>
         </div>
 
@@ -215,26 +262,95 @@ export function ScopeDrawer() {
           </div>
         ) : null}
 
+        {scope.status === '=BLK' ? (
+          <>
+            <div className="mt-4 font-mono text-[10px] uppercase tracking-widest text-zinc-500">
+              Quarantine Controls
+            </div>
+            <div className="mt-2 grid grid-cols-1 gap-2">
+              {blockedActionButtons.map((button) => (
+                <button
+                  key={button.action}
+                  type="button"
+                  disabled={actionPending}
+                  onClick={() => {
+                    void dispatchScopeAction(scope.scope_id, button.action).catch(
+                      () => {},
+                    );
+                  }}
+                  className={`rounded-md border px-3 py-2 text-left text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${button.tone}`}
+                >
+                  {actionPending ? 'Working…' : button.label}
+                </button>
+              ))}
+            </div>
+          </>
+        ) : null}
+
         <div className="mt-4 font-mono text-[10px] uppercase tracking-widest text-zinc-500">
-          Controls
+          Recent Scoped Activity
         </div>
-        <div className="mt-2 grid grid-cols-1 gap-2">
-          {actionButtons.map((button) => (
-            <button
-              key={button.action}
-              type="button"
-              disabled={actionPending}
-              onClick={() => {
-                void dispatchScopeAction(scope.scope_id, button.action).catch(
-                  () => {},
-                );
-              }}
-              className={`rounded-md border px-3 py-2 text-left text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${button.tone}`}
-            >
-              {actionPending ? 'Working…' : button.label}
-            </button>
-          ))}
+        <div className="mt-2 rounded-lg border border-zinc-800 bg-zinc-900/50">
+          {scopedActivity.length === 0 ? (
+            <div className="px-3 py-2 font-mono text-[10px] text-zinc-600">
+              No telemetry events for this scope yet.
+            </div>
+          ) : (
+            <div className="divide-y divide-zinc-800/70">
+              {scopedActivity.map((event) => (
+                <div
+                  key={`${event.id}-${event.run_id}`}
+                  className="grid grid-cols-[64px_72px_1fr] gap-2 px-3 py-1.5 font-mono text-[10px]"
+                >
+                  <span className="text-zinc-600">
+                    {formatActivityTime(event.created_at)}
+                  </span>
+                  <span className="truncate text-zinc-400">
+                    {event.event_type}
+                  </span>
+                  <span className="truncate text-zinc-300" title={event.node_id ?? ''}>
+                    {typeof event.payload.status === 'string'
+                      ? event.payload.status
+                      : typeof event.payload.phase === 'string'
+                        ? event.payload.phase
+                        : typeof event.payload.command === 'string'
+                          ? event.payload.command
+                          : event.node_id ?? '—'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
+
+        <div className="mt-4 font-mono text-[10px] uppercase tracking-widest text-rose-400/80">
+          Danger Zone
+        </div>
+        {scope.status === '=ACT' ? (
+          <div className="mt-1 font-mono text-[10px] text-zinc-500">
+            Active scopes cannot be deleted. Abort or finish the active lane
+            first.
+          </div>
+        ) : null}
+        <button
+          type="button"
+          disabled={deleteDisabled}
+          onClick={() => {
+            if (!deleteArmed) {
+              setDeleteArmed(true);
+              return;
+            }
+            setDeleteArmed(false);
+            void deleteScope(scope.scope_id).catch(() => {});
+          }}
+          className={`mt-2 w-full rounded-md border px-3 py-2 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+            deleteArmed
+              ? 'border-rose-500/60 bg-rose-500/20 text-rose-100 hover:bg-rose-500/30'
+              : 'border-rose-500/30 bg-rose-500/5 text-rose-300 hover:bg-rose-500/10'
+          }`}
+        >
+          {deleteArmed ? 'Confirm Delete Scope' : 'Delete Scope'}
+        </button>
       </div>
     </aside>
   );

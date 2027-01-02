@@ -3,6 +3,8 @@ node_modules/
 dist/
 build/
 .vite/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
 
 # Runtime data
 sorche.db

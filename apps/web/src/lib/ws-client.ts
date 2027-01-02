@@ -7,6 +7,7 @@
  */
 
 import { useBoardStore, type BoardEvent } from '../store/board-store';
+import { getBackendOriginSync } from './desktop-bridge';
 
 export interface BoardSocketLike {
   onopen: ((event: unknown) => void) | null;
@@ -40,7 +41,29 @@ function defaultWebSocketFactory(url: string): BoardSocketLike {
   return new ctor(url);
 }
 
+function toWsOrigin(origin: string): string {
+  try {
+    const parsed = new URL(origin);
+    const protocol =
+      parsed.protocol === 'https:'
+        ? 'wss:'
+        : parsed.protocol === 'http:'
+          ? 'ws:'
+          : parsed.protocol;
+    return `${protocol}//${parsed.host}`;
+  } catch {
+    return origin
+      .replace(/^https:/i, 'wss:')
+      .replace(/^http:/i, 'ws:')
+      .replace(/\/+$/, '');
+  }
+}
+
 export function defaultBoardWsUrl(): string {
+  const backendOrigin = getBackendOriginSync();
+  if (backendOrigin !== '') {
+    return `${toWsOrigin(backendOrigin)}/ws/board`;
+  }
   const location = (
     globalThis as unknown as {
       location?: { protocol?: string; host?: string };
@@ -113,6 +136,18 @@ export function createBoardWsClient(
       ) {
         await store.handleBoardEvent(event);
       }
+      return;
+    }
+    if (frame.type === 'workspace:changed') {
+      await store.handleWorkspaceChanged();
+      return;
+    }
+    if (frame.type === 'run:status') {
+      await store.handleRunStatus(frame);
+      return;
+    }
+    if (frame.type === 'telemetry:event' && frame.event) {
+      store.handleTelemetryEvent(frame.event);
     }
   };
 

@@ -10,6 +10,11 @@
  */
 
 import { create } from 'zustand';
+import {
+  getBackendOriginSync,
+  resolveBackendOrigin,
+  setBackendOrigin,
+} from '../lib/desktop-bridge';
 
 export type ScopeStatus = '=TODO' | '=WAIT' | '=ACT' | '=DONE' | '=BLK';
 
@@ -92,6 +97,86 @@ export type ConnectionStatus =
 
 export type ViewMode = 'scopes' | 'pipeline';
 
+export type RunLifecycleStatus =
+  | 'idle'
+  | 'running'
+  | 'paused'
+  | 'completed'
+  | 'aborted'
+  | 'error';
+
+export interface RunStatusSnapshot {
+  status: RunLifecycleStatus;
+  activeRunId: string | null;
+  startedAt: string | null;
+  lastResult?: unknown;
+  lastError?: string | null;
+}
+
+export interface WorkspacePreflightIssue {
+  severity: string;
+  code: string;
+  message: string;
+  path?: string;
+}
+
+export interface WorkspacePreflight {
+  ok: boolean;
+  issues: WorkspacePreflightIssue[];
+}
+
+export interface WorkspaceSummary {
+  opened: boolean;
+  projectRoot: string | null;
+  layoutMode: string | null;
+  providerIds: string[];
+  preflight: WorkspacePreflight | null;
+  recentProjects: string[];
+}
+
+export interface RunListEntry {
+  runId: string;
+  eventCount: number;
+  totalCostUsd: number;
+  passedGates: number;
+  failedGates: number;
+  firstAt: string;
+  lastAt: string;
+}
+
+export interface ActivityEvent {
+  id: number;
+  seq?: number;
+  run_id: string;
+  scope_id: string | null;
+  node_id: string | null;
+  event_type: string;
+  payload: Record<string, unknown>;
+  prompt_tokens: number;
+  cached_tokens: number;
+  completion_tokens: number;
+  estimated_cost_usd: number;
+  created_at: string;
+}
+
+export type DockTab = 'activity' | 'telemetry';
+export type StatusFilter = 'ALL' | ScopeStatus;
+
+export interface CreateScopePayload {
+  scope_id: string;
+  cluster?: string;
+  paths_rw: string[];
+  paths_ro?: string[];
+  depends_on?: string[];
+  exclusive_lock?: boolean;
+  contract_change?: boolean;
+}
+
+export interface StartRunOptions {
+  runId?: string;
+  modelOverride?: string;
+}
+
 export interface BoardStoreState {
   scopesById: Record<string, ScopeRecord>;
   lastSeq: number;
@@ -106,11 +191,26 @@ export interface BoardStoreState {
   actionPending: boolean;
   pendingActions: number;
   lastError: string | null;
+  workspace: WorkspaceSummary | null;
+  workspaceBusy: boolean;
+  workspaceError: string | null;
+  runStatus: RunStatusSnapshot;
+  runs: RunListEntry[];
+  activityEvents: ActivityEvent[];
+  sidebarOpen: boolean;
+  createScopeOpen: boolean;
+  searchQuery: string;
+  statusFilter: StatusFilter;
+  hoveredScopeId: string | null;
+  dockTab: DockTab;
 
   applyInitialSnapshot: (scopes: ScopeRecord[], latestSeq: number) => void;
   fetchInitialSnapshot: () => Promise<void>;
   handleBoardEvent: (event: BoardEvent) => Promise<void>;
   handleBoardHello: (latestSeq: number) => Promise<void>;
+  handleWorkspaceChanged: () => Promise<void>;
+  handleRunStatus: (frame: unknown) => Promise<void>;
+  handleTelemetryEvent: (event: unknown) => void;
   resyncFromSeq: (sinceSeq: number) => Promise<void>;
   dispatchScopeAction: (scopeId: string, action: ScopeAction) => Promise<void>;
   fetchHealth: () => Promise<HealthResponse>;
@@ -118,11 +218,37 @@ export interface BoardStoreState {
   approveBootstrap: (
     signoffBy: string,
   ) => Promise<{ ok: boolean; signoffBy: string }>;
+  bootstrapStudio: () => Promise<void>;
+  fetchWorkspace: () => Promise<WorkspaceSummary>;
+  openWorkspace: (projectRoot: string) => Promise<WorkspaceSummary>;
+  closeWorkspace: () => Promise<WorkspaceSummary>;
+  fetchRunStatus: () => Promise<RunStatusSnapshot>;
+  fetchRuns: () => Promise<RunListEntry[]>;
+  startRun: (
+    opts?: StartRunOptions,
+  ) => Promise<{ ok: boolean; runId: string; status: string }>;
+  pauseRun: () => Promise<{ ok: boolean; status: string; runId?: string }>;
+  resumeRun: () => Promise<{ ok: boolean; status: string; runId?: string }>;
+  abortRun: () => Promise<{ ok: boolean; status: string; runId?: string }>;
+  createScope: (
+    payload: CreateScopePayload,
+  ) => Promise<{ ok: boolean; scope: ScopeRecord; seq: number }>;
+  deleteScope: (
+    scopeId: string,
+  ) => Promise<{ ok: boolean; scopeId: string; seq: number }>;
+  loadRunEvents: (runId: string) => Promise<void>;
   setSelectedScopeId: (scopeId: string | null) => void;
   setViewMode: (mode: ViewMode) => void;
   setConnectionStatus: (status: ConnectionStatus) => void;
   setActiveRunId: (runId: string | null) => void;
   clearLastError: () => void;
+  setSidebarOpen: (open: boolean) => void;
+  toggleSidebar: () => void;
+  setCreateScopeOpen: (open: boolean) => void;
+  setSearchQuery: (query: string) => void;
+  setStatusFilter: (filter: StatusFilter) => void;
+  setHoveredScopeId: (scopeId: string | null) => void;
+  setDockTab: (tab: DockTab) => void;
 }
 
 interface InitialSnapshotResponse {
@@ -139,10 +265,26 @@ const SCOPE_STATUSES: readonly ScopeStatus[] = [
   '=BLK',
 ];
 
+const RUN_STATUSES: readonly RunLifecycleStatus[] = [
+  'idle',
+  'running',
+  'paused',
+  'completed',
+  'aborted',
+  'error',
+];
+
 function isScopeStatus(value: unknown): value is ScopeStatus {
   return (
     typeof value === 'string' &&
     (SCOPE_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+function isRunStatus(value: unknown): value is RunLifecycleStatus {
+  return (
+    typeof value === 'string' &&
+    (RUN_STATUSES as readonly string[]).includes(value)
   );
 }
 
@@ -161,6 +303,109 @@ function finiteNumberFrom(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value)
     ? value
     : undefined;
+}
+
+function defaultRunStatus(): RunStatusSnapshot {
+  return {
+    status: 'idle',
+    activeRunId: null,
+    startedAt: null,
+    lastError: null,
+  };
+}
+
+function normalizeWorkspace(raw: unknown): WorkspaceSummary {
+  const record = asRecord(raw) ?? {};
+  const preflightRecord = asRecord(record.preflight);
+  let preflight: WorkspacePreflight | null = null;
+  if (preflightRecord) {
+    const rawIssues = Array.isArray(preflightRecord.issues)
+      ? preflightRecord.issues
+      : [];
+    const issues: WorkspacePreflightIssue[] = [];
+    for (const item of rawIssues) {
+      const issue = asRecord(item);
+      if (!issue || typeof issue.message !== 'string') continue;
+      issues.push({
+        severity:
+          typeof issue.severity === 'string' ? issue.severity : 'error',
+        code: typeof issue.code === 'string' ? issue.code : 'issue',
+        message: issue.message,
+        ...(typeof issue.path === 'string' ? { path: issue.path } : {}),
+      });
+    }
+    preflight = { ok: preflightRecord.ok === true, issues };
+  }
+  return {
+    opened: record.opened === true,
+    projectRoot:
+      typeof record.projectRoot === 'string' ? record.projectRoot : null,
+    layoutMode:
+      typeof record.layoutMode === 'string' ? record.layoutMode : null,
+    providerIds: stringArrayFrom(record.providerIds) ?? [],
+    preflight,
+    recentProjects: stringArrayFrom(record.recentProjects) ?? [],
+  };
+}
+
+function normalizeRunStatus(raw: unknown): RunStatusSnapshot {
+  const record = asRecord(raw) ?? {};
+  const status = isRunStatus(record.status) ? record.status : 'idle';
+  return {
+    status,
+    activeRunId:
+      typeof record.activeRunId === 'string' ? record.activeRunId : null,
+    startedAt:
+      typeof record.startedAt === 'string' ? record.startedAt : null,
+    ...(record.lastResult !== undefined
+      ? { lastResult: record.lastResult }
+      : {}),
+    lastError:
+      typeof record.lastError === 'string' ? record.lastError : null,
+  };
+}
+
+function normalizeRunList(raw: unknown): RunListEntry[] {
+  const record = asRecord(raw);
+  const rawRuns = record && Array.isArray(record.runs) ? record.runs : [];
+  const runs: RunListEntry[] = [];
+  for (const item of rawRuns) {
+    const entry = asRecord(item);
+    if (!entry || typeof entry.runId !== 'string') continue;
+    runs.push({
+      runId: entry.runId,
+      eventCount: finiteNumberFrom(entry.eventCount) ?? 0,
+      totalCostUsd: finiteNumberFrom(entry.totalCostUsd) ?? 0,
+      passedGates: finiteNumberFrom(entry.passedGates) ?? 0,
+      failedGates: finiteNumberFrom(entry.failedGates) ?? 0,
+      firstAt: typeof entry.firstAt === 'string' ? entry.firstAt : '',
+      lastAt: typeof entry.lastAt === 'string' ? entry.lastAt : '',
+    });
+  }
+  return runs;
+}
+
+function normalizeActivityEvent(raw: unknown): ActivityEvent | null {
+  const record = asRecord(raw);
+  if (!record) return null;
+  const id = finiteNumberFrom(record.id) ?? finiteNumberFrom(record.seq);
+  if (id === undefined) return null;
+  const seq = finiteNumberFrom(record.seq) ?? id;
+  return {
+    id: Math.trunc(id),
+    seq: Math.trunc(seq),
+    run_id: typeof record.run_id === 'string' ? record.run_id : '',
+    scope_id: typeof record.scope_id === 'string' ? record.scope_id : null,
+    node_id: typeof record.node_id === 'string' ? record.node_id : null,
+    event_type:
+      typeof record.event_type === 'string' ? record.event_type : 'status',
+    payload: asRecord(record.payload) ?? {},
+    prompt_tokens: finiteNumberFrom(record.prompt_tokens) ?? 0,
+    cached_tokens: finiteNumberFrom(record.cached_tokens) ?? 0,
+    completion_tokens: finiteNumberFrom(record.completion_tokens) ?? 0,
+    estimated_cost_usd: finiteNumberFrom(record.estimated_cost_usd) ?? 0,
+    created_at: typeof record.created_at === 'string' ? record.created_at : '',
+  };
 }
 
 function defaultScope(scopeId: string, updatedAt: string): ScopeRecord {
@@ -194,6 +439,12 @@ export function applyBoardEventToScopes(
     event.scope_id === ''
   ) {
     return scopesById;
+  }
+  if (event.event_type === 'scope_deleted') {
+    if (!(event.scope_id in scopesById)) return scopesById;
+    const next = { ...scopesById };
+    delete next[event.scope_id];
+    return next;
   }
   const existing = scopesById[event.scope_id];
   const payload = asRecord(event.payload) ?? {};
@@ -278,6 +529,12 @@ function httpError(status: number, payload: unknown): HttpError {
   return error;
 }
 
+function apiUrl(url: string): string {
+  const origin = getBackendOriginSync();
+  if (origin === '' || !url.startsWith('/')) return url;
+  return `${origin}${url}`;
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     ...(init?.body !== undefined ? { 'content-type': 'application/json' } : {}),
@@ -285,7 +542,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       ? (init.headers as Record<string, string>)
       : {}),
   };
-  const response = await fetch(url, { ...init, headers });
+  const response = await fetch(apiUrl(url), { ...init, headers });
   const rawText = await response.text();
   let payload: unknown = null;
   if (rawText.trim() !== '') {
@@ -331,12 +588,25 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
   actionPending: false,
   pendingActions: 0,
   lastError: null,
+  workspace: null,
+  workspaceBusy: false,
+  workspaceError: null,
+  runStatus: defaultRunStatus(),
+  runs: [],
+  activityEvents: [],
+  sidebarOpen: true,
+  createScopeOpen: false,
+  searchQuery: '',
+  statusFilter: 'ALL',
+  hoveredScopeId: null,
+  dockTab: 'activity',
 
   applyInitialSnapshot: (scopes, latestSeq) => {
     resyncGeneration += 1;
     const nextScopes = mapScopes(scopes);
     const current = get();
     const currentSelected = current.selectedScopeId;
+    const currentHovered = current.hoveredScopeId;
     set({
       scopesById: nextScopes,
       lastSeq: Math.max(current.lastSeq, latestSeq),
@@ -345,6 +615,10 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
       selectedScopeId:
         currentSelected && nextScopes[currentSelected]
           ? currentSelected
+          : null,
+      hoveredScopeId:
+        currentHovered && nextScopes[currentHovered]
+          ? currentHovered
           : null,
       lastError: null,
     });
@@ -438,6 +712,7 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
         if (page.snapshot && Array.isArray(page.snapshot.scopes)) {
           const nextScopes = mapScopes(page.snapshot.scopes);
           const currentSelected = get().selectedScopeId;
+          const currentHovered = get().hoveredScopeId;
           set({
             scopesById: nextScopes,
             lastSeq: nextLastSeq,
@@ -448,6 +723,10 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
             selectedScopeId:
               currentSelected && nextScopes[currentSelected]
                 ? currentSelected
+                : null,
+            hoveredScopeId:
+              currentHovered && nextScopes[currentHovered]
+                ? currentHovered
                 : null,
           });
           return;
@@ -461,6 +740,8 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
           if (event.seq <= sinceSeq) continue;
           nextScopes = applyBoardEventToScopes(nextScopes, event);
         }
+        const currentSelected = get().selectedScopeId;
+        const currentHovered = get().hoveredScopeId;
         set({
           scopesById: nextScopes,
           lastSeq: nextLastSeq,
@@ -468,6 +749,12 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
           needsResync: false,
           connectionStatus: 'connected',
           lastError: null,
+          ...(currentSelected && !nextScopes[currentSelected]
+            ? { selectedScopeId: null }
+            : {}),
+          ...(currentHovered && !nextScopes[currentHovered]
+            ? { hoveredScopeId: null }
+            : {}),
         });
       } catch (error) {
         if (token === resyncGeneration) {
@@ -506,7 +793,9 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
     if (event.seq === currentLastSeq + 1) {
       const payload = asRecord(event.payload) ?? {};
       const hasEmbeddedScope = asRecord(payload.scope) !== undefined;
+      const isDeleted = event.event_type === 'scope_deleted';
       if (
+        !isDeleted &&
         !hasEmbeddedScope &&
         !get().scopesById[event.scope_id]
       ) {
@@ -514,9 +803,17 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
         await get().fetchInitialSnapshot();
         return;
       }
+      const nextScopes = applyBoardEventToScopes(get().scopesById, event);
+      const state = get();
       set({
-        scopesById: applyBoardEventToScopes(get().scopesById, event),
+        scopesById: nextScopes,
         lastSeq: event.seq,
+        ...(isDeleted && state.selectedScopeId === event.scope_id
+          ? { selectedScopeId: null }
+          : {}),
+        ...(isDeleted && state.hoveredScopeId === event.scope_id
+          ? { hoveredScopeId: null }
+          : {}),
       });
       return;
     }
@@ -530,6 +827,97 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
       return;
     }
     set({ connectionStatus: 'connected' });
+  },
+
+  handleWorkspaceChanged: async () => {
+    resyncGeneration += 1;
+    activeResync = null;
+    drainInFlight = null;
+    bufferedEvents = [];
+    set({
+      scopesById: {},
+      lastSeq: 0,
+      initialized: false,
+      needsResync: true,
+      selectedScopeId: null,
+      hoveredScopeId: null,
+      activityEvents: [],
+      runSummary: null,
+      activeRunId: null,
+      runs: [],
+      runStatus: defaultRunStatus(),
+      lastError: null,
+    });
+    try {
+      const workspace = await get().fetchWorkspace();
+      if (workspace.opened) {
+        await Promise.all([
+          get().fetchInitialSnapshot().catch(() => undefined),
+          get().fetchRunStatus().catch(() => undefined),
+          get().fetchRuns().catch(() => undefined),
+        ]);
+      }
+    } catch (error) {
+      set({ lastError: toErrorMessage(error) });
+    }
+  },
+
+  handleRunStatus: async (frame) => {
+    const previous = get().runStatus;
+    const next = normalizeRunStatus(frame);
+    set((state) => ({
+      runStatus: next,
+      ...(next.activeRunId && !state.activeRunId
+        ? { activeRunId: next.activeRunId }
+        : {}),
+      lastError: null,
+    }));
+    const isTerminal = (status: RunLifecycleStatus): boolean =>
+      status === 'completed' || status === 'aborted' || status === 'error';
+    if (isTerminal(next.status) && !isTerminal(previous.status)) {
+      const runId =
+        next.activeRunId ?? previous.activeRunId ?? get().activeRunId;
+      const tasks: Array<Promise<unknown>> = [
+        get().fetchRuns().catch(() => undefined),
+      ];
+      if (runId && runId.trim() !== '') {
+        tasks.push(get().loadRunEvents(runId).catch(() => undefined));
+        if (get().runSummary?.runId === runId) {
+          tasks.push(get().fetchRunSummary(runId).catch(() => undefined));
+        }
+      }
+      await Promise.all(tasks);
+    }
+  },
+
+  handleTelemetryEvent: (rawEvent) => {
+    const event = normalizeActivityEvent(rawEvent);
+    if (!event) return;
+    set((state) => {
+      const duplicate = state.activityEvents.some(
+        (existing) =>
+          existing.id === event.id ||
+          (event.seq !== undefined &&
+            (existing.id === event.seq || existing.seq === event.seq)) ||
+          existing.seq === event.id,
+      );
+      if (duplicate) return {};
+      const next = [...state.activityEvents, event]
+        .sort((left, right) => left.id - right.id)
+        .slice(-500);
+      const selected =
+        state.activeRunId && state.activeRunId.trim() !== ''
+          ? state.activeRunId
+          : event.run_id !== ''
+            ? event.run_id
+            : null;
+      return {
+        activityEvents: next,
+        ...(selected && selected !== state.activeRunId
+          ? { activeRunId: selected }
+          : {}),
+      };
+    });
   },
 
   dispatchScopeAction: async (scopeId, action) => {
@@ -633,11 +1021,394 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
     }
   },
 
+  bootstrapStudio: async () => {
+    try {
+      await resolveBackendOrigin();
+      const healthTask = get().fetchHealth().catch(() => undefined);
+      const workspace = await get().fetchWorkspace();
+      await healthTask;
+      if (workspace.opened) {
+        await Promise.all([
+          get().fetchInitialSnapshot().catch(() => undefined),
+          get().fetchRunStatus().catch(() => undefined),
+          get().fetchRuns().catch(() => undefined),
+        ]);
+      }
+    } catch (error) {
+      set({ lastError: toErrorMessage(error) });
+    }
+  },
+
+  fetchWorkspace: async () => {
+    try {
+      const workspace = normalizeWorkspace(
+        await requestJson<unknown>('/api/workspace'),
+      );
+      set({ workspace, workspaceError: null, lastError: null });
+      return workspace;
+    } catch (error) {
+      const message = toErrorMessage(error);
+      set({ workspaceError: message, lastError: message });
+      throw asError(error);
+    }
+  },
+
+  openWorkspace: async (projectRoot) => {
+    set({ workspaceBusy: true, workspaceError: null, lastError: null });
+    try {
+      const workspace = normalizeWorkspace(
+        await requestJson<unknown>('/api/workspace/open', {
+          method: 'POST',
+          body: JSON.stringify({ projectRoot }),
+        }),
+      );
+      resyncGeneration += 1;
+      activeResync = null;
+      drainInFlight = null;
+      bufferedEvents = [];
+      set({
+        workspace,
+        workspaceBusy: false,
+        workspaceError: null,
+        scopesById: {},
+        lastSeq: 0,
+        initialized: false,
+        needsResync: false,
+        selectedScopeId: null,
+        hoveredScopeId: null,
+        activityEvents: [],
+        runSummary: null,
+        activeRunId: null,
+        runs: [],
+        runStatus: defaultRunStatus(),
+        lastError: null,
+      });
+      return workspace;
+    } catch (error) {
+      const message = toErrorMessage(error);
+      set({
+        workspaceBusy: false,
+        workspaceError: message,
+        lastError: message,
+      });
+      throw asError(error);
+    }
+  },
+
+  closeWorkspace: async () => {
+    set({ workspaceBusy: true, workspaceError: null, lastError: null });
+    try {
+      const workspace = normalizeWorkspace(
+        await requestJson<unknown>('/api/workspace/close', {
+          method: 'POST',
+        }),
+      );
+      resyncGeneration += 1;
+      activeResync = null;
+      drainInFlight = null;
+      bufferedEvents = [];
+      set({
+        workspace,
+        workspaceBusy: false,
+        workspaceError: null,
+        scopesById: {},
+        lastSeq: 0,
+        initialized: false,
+        needsResync: false,
+        selectedScopeId: null,
+        hoveredScopeId: null,
+        activityEvents: [],
+        runSummary: null,
+        activeRunId: null,
+        runs: [],
+        runStatus: defaultRunStatus(),
+        lastError: null,
+      });
+      return workspace;
+    } catch (error) {
+      const message = toErrorMessage(error);
+      set({
+        workspaceBusy: false,
+        workspaceError: message,
+        lastError: message,
+      });
+      throw asError(error);
+    }
+  },
+
+  fetchRunStatus: async () => {
+    try {
+      const runStatus = normalizeRunStatus(
+        await requestJson<unknown>('/api/runs/status'),
+      );
+      set((state) => ({
+        runStatus,
+        ...(runStatus.activeRunId && !state.activeRunId
+          ? { activeRunId: runStatus.activeRunId }
+          : {}),
+        lastError: null,
+      }));
+      return runStatus;
+    } catch (error) {
+      set({ lastError: toErrorMessage(error) });
+      throw asError(error);
+    }
+  },
+
+  fetchRuns: async () => {
+    try {
+      const runs = normalizeRunList(await requestJson<unknown>('/api/runs'));
+      set({ runs, lastError: null });
+      return runs;
+    } catch (error) {
+      set({ lastError: toErrorMessage(error) });
+      throw asError(error);
+    }
+  },
+
+  startRun: async (opts) => {
+    try {
+      const body =
+        opts && (opts.runId !== undefined || opts.modelOverride !== undefined)
+          ? JSON.stringify({
+              ...(opts.runId !== undefined ? { runId: opts.runId } : {}),
+              ...(opts.modelOverride !== undefined
+                ? { modelOverride: opts.modelOverride }
+                : {}),
+            })
+          : undefined;
+      const raw = await requestJson<
+        { ok?: boolean; runId?: string; status?: string } | null
+      >('/api/runs/start', {
+        method: 'POST',
+        ...(body !== undefined ? { body } : {}),
+      });
+      const runId =
+        typeof raw?.runId === 'string'
+          ? raw.runId
+          : (opts?.runId ?? '');
+      const status = typeof raw?.status === 'string' ? raw.status : 'running';
+      set({
+        runStatus: {
+          status: 'running',
+          activeRunId: runId === '' ? null : runId,
+          startedAt: new Date().toISOString(),
+          lastError: null,
+        },
+        ...(runId !== '' ? { activeRunId: runId } : {}),
+        lastError: null,
+      });
+      return { ok: raw?.ok !== false, runId, status };
+    } catch (error) {
+      set({ lastError: toErrorMessage(error) });
+      throw asError(error);
+    }
+  },
+
+  pauseRun: async () => {
+    try {
+      const raw = await requestJson<{
+        ok?: boolean;
+        status?: string;
+        runId?: string;
+      } | null>('/api/runs/pause', { method: 'POST' });
+      set((state) => ({
+        runStatus: { ...state.runStatus, status: 'paused', lastError: null },
+        lastError: null,
+      }));
+      return {
+        ok: raw?.ok !== false,
+        status: typeof raw?.status === 'string' ? raw.status : 'paused',
+        ...(typeof raw?.runId === 'string' ? { runId: raw.runId } : {}),
+      };
+    } catch (error) {
+      set({ lastError: toErrorMessage(error) });
+      throw asError(error);
+    }
+  },
+
+  resumeRun: async () => {
+    try {
+      const raw = await requestJson<{
+        ok?: boolean;
+        status?: string;
+        runId?: string;
+      } | null>('/api/runs/resume', { method: 'POST' });
+      set((state) => ({
+        runStatus: { ...state.runStatus, status: 'running', lastError: null },
+        lastError: null,
+      }));
+      return {
+        ok: raw?.ok !== false,
+        status: typeof raw?.status === 'string' ? raw.status : 'running',
+        ...(typeof raw?.runId === 'string' ? { runId: raw.runId } : {}),
+      };
+    } catch (error) {
+      set({ lastError: toErrorMessage(error) });
+      throw asError(error);
+    }
+  },
+
+  abortRun: async () => {
+    try {
+      const raw = await requestJson<{
+        ok?: boolean;
+        status?: string;
+        runId?: string;
+      } | null>('/api/runs/abort', { method: 'POST' });
+      set((state) => ({
+        runStatus: {
+          ...state.runStatus,
+          status: 'aborted',
+          activeRunId: null,
+          lastError: null,
+        },
+        lastError: null,
+      }));
+      return {
+        ok: raw?.ok !== false,
+        status: typeof raw?.status === 'string' ? raw.status : 'aborted',
+        ...(typeof raw?.runId === 'string' ? { runId: raw.runId } : {}),
+      };
+    } catch (error) {
+      set({ lastError: toErrorMessage(error) });
+      throw asError(error);
+    }
+  },
+
+  createScope: async (payload) => {
+    const pendingActions = get().pendingActions + 1;
+    set({ pendingActions, actionPending: pendingActions > 0, lastError: null });
+    try {
+      const response = await requestJson<{
+        ok: boolean;
+        scope: ScopeRecord;
+        seq: number;
+      }>('/api/board/scopes', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      const scope =
+        response && response.scope && typeof response.scope.scope_id === 'string'
+          ? response.scope
+          : undefined;
+      set((state) => {
+        const nextPending = Math.max(0, state.pendingActions - 1);
+        if (!scope) {
+          return {
+            pendingActions: nextPending,
+            actionPending: nextPending > 0,
+            lastError: 'Scope create response missing scope',
+          };
+        }
+        return {
+          scopesById: { ...state.scopesById, [scope.scope_id]: scope },
+          pendingActions: nextPending,
+          actionPending: nextPending > 0,
+          lastError: null,
+        };
+      });
+      return response;
+    } catch (error) {
+      set((state) => {
+        const nextPending = Math.max(0, state.pendingActions - 1);
+        return {
+          pendingActions: nextPending,
+          actionPending: nextPending > 0,
+          lastError: toErrorMessage(error),
+        };
+      });
+      throw asError(error);
+    }
+  },
+
+  deleteScope: async (scopeId) => {
+    const pendingActions = get().pendingActions + 1;
+    set({ pendingActions, actionPending: pendingActions > 0, lastError: null });
+    try {
+      const response = await requestJson<{
+        ok: boolean;
+        scopeId: string;
+        seq: number;
+      }>(`/api/board/scopes/${encodeURIComponent(scopeId)}`, {
+        method: 'DELETE',
+      });
+      set((state) => {
+        const nextScopes = { ...state.scopesById };
+        delete nextScopes[scopeId];
+        const nextPending = Math.max(0, state.pendingActions - 1);
+        return {
+          scopesById: nextScopes,
+          selectedScopeId:
+            state.selectedScopeId === scopeId ? null : state.selectedScopeId,
+          hoveredScopeId:
+            state.hoveredScopeId === scopeId ? null : state.hoveredScopeId,
+          pendingActions: nextPending,
+          actionPending: nextPending > 0,
+          lastError: null,
+        };
+      });
+      return response;
+    } catch (error) {
+      set((state) => {
+        const nextPending = Math.max(0, state.pendingActions - 1);
+        return {
+          pendingActions: nextPending,
+          actionPending: nextPending > 0,
+          lastError: toErrorMessage(error),
+        };
+      });
+      throw asError(error);
+    }
+  },
+
+  loadRunEvents: async (runId) => {
+    const trimmed = runId.trim();
+    if (trimmed === '') return;
+    try {
+      const payload = await requestJson<{ runId?: string; events?: unknown }>(
+        `/api/runs/${encodeURIComponent(trimmed)}/events`,
+      );
+      const incoming = Array.isArray(payload?.events)
+        ? payload.events
+            .map((entry) => normalizeActivityEvent(entry))
+            .filter((entry): entry is ActivityEvent => entry !== null)
+        : [];
+      set((state) => {
+        const byId = new Map<number, ActivityEvent>();
+        for (const event of incoming) byId.set(event.id, event);
+        for (const event of state.activityEvents) {
+          if (event.run_id === trimmed && !byId.has(event.id)) {
+            byId.set(event.id, event);
+          }
+        }
+        const activityEvents = [...byId.values()]
+          .sort((left, right) => left.id - right.id)
+          .slice(-500);
+        return {
+          activityEvents,
+          activeRunId: trimmed,
+          lastError: null,
+        };
+      });
+    } catch (error) {
+      set({ lastError: toErrorMessage(error) });
+      throw asError(error);
+    }
+  },
+
   setSelectedScopeId: (selectedScopeId) => set({ selectedScopeId }),
   setViewMode: (viewMode) => set({ viewMode }),
   setConnectionStatus: (connectionStatus) => set({ connectionStatus }),
   setActiveRunId: (activeRunId) => set({ activeRunId }),
   clearLastError: () => set({ lastError: null }),
+  setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
+  toggleSidebar: () => set((state) => ({ sidebarOpen: !state.sidebarOpen })),
+  setCreateScopeOpen: (createScopeOpen) => set({ createScopeOpen }),
+  setSearchQuery: (searchQuery) => set({ searchQuery }),
+  setStatusFilter: (statusFilter) => set({ statusFilter }),
+  setHoveredScopeId: (hoveredScopeId) => set({ hoveredScopeId }),
+  setDockTab: (dockTab) => set({ dockTab }),
 }));
 
 async function drainBufferedBoardEvents(): Promise<void> {
@@ -668,6 +1439,7 @@ export function resetBoardStore(): void {
   activeResync = null;
   drainInFlight = null;
   bufferedEvents = [];
+  setBackendOrigin('');
   useBoardStore.setState({
     scopesById: {},
     lastSeq: 0,
@@ -682,5 +1454,17 @@ export function resetBoardStore(): void {
     actionPending: false,
     pendingActions: 0,
     lastError: null,
+    workspace: null,
+    workspaceBusy: false,
+    workspaceError: null,
+    runStatus: defaultRunStatus(),
+    runs: [],
+    activityEvents: [],
+    sidebarOpen: true,
+    createScopeOpen: false,
+    searchQuery: '',
+    statusFilter: 'ALL',
+    hoveredScopeId: null,
+    dockTab: 'activity',
   });
 }

@@ -1,36 +1,58 @@
 import { useEffect } from 'react';
-import { TopBar } from './components/TopBar';
+import { BottomDock } from './components/BottomDock';
+import { CreateScopeModal } from './components/CreateScopeModal';
 import { ScopeCanvas } from './components/ScopeCanvas';
 import { ScopeDrawer } from './components/ScopeDrawer';
-import { TelemetryPanel } from './components/TelemetryPanel';
+import { ScopeSidebar } from './components/ScopeSidebar';
+import { TopBar } from './components/TopBar';
+import { WelcomeScreen } from './components/WelcomeScreen';
 import { createBoardWsClient, type BoardWsClient } from './lib/ws-client';
 import { useBoardStore } from './store/board-store';
 
 export function App() {
-  const fetchHealth = useBoardStore((state) => state.fetchHealth);
-  const fetchInitialSnapshot = useBoardStore(
-    (state) => state.fetchInitialSnapshot,
-  );
+  const workspace = useBoardStore((state) => state.workspace);
 
   useEffect(() => {
-    void fetchHealth().catch(() => {});
-    void fetchInitialSnapshot().catch(() => {});
-    const client: BoardWsClient = createBoardWsClient();
-    return () => {
-      client.close();
+    let cancelled = false;
+    let client: BoardWsClient | null = null;
+    const start = async (): Promise<void> => {
+      await useBoardStore.getState().bootstrapStudio().catch(() => {});
+      if (cancelled) return;
+      client = createBoardWsClient();
     };
-  }, [fetchHealth, fetchInitialSnapshot]);
+    void start();
+    return () => {
+      cancelled = true;
+      client?.close();
+    };
+  }, []);
+
+  if (!workspace) {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-zinc-950 font-mono text-xs text-zinc-500">
+        Booting SOrche Studio…
+      </div>
+    );
+  }
+
+  if (!workspace.opened) {
+    return <WelcomeScreen />;
+  }
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100">
       <TopBar />
-      <main className="flex min-h-0 flex-1 flex-col">
-        <div className="relative min-h-0 flex-1">
-          <ScopeCanvas />
-        </div>
-        <TelemetryPanel />
-      </main>
+      <div className="flex min-h-0 flex-1">
+        <ScopeSidebar />
+        <main className="flex min-w-0 flex-1 flex-col">
+          <div className="relative min-h-0 flex-1">
+            <ScopeCanvas />
+          </div>
+          <BottomDock />
+        </main>
+      </div>
       <ScopeDrawer />
+      <CreateScopeModal />
     </div>
   );
 }

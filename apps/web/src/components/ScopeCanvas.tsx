@@ -1,10 +1,11 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import {
   Background,
   Controls,
   Handle,
   MarkerType,
+  MiniMap,
   Position,
   ReactFlow,
   type Edge,
@@ -15,6 +16,7 @@ import {
   useBoardStore,
   type ScopeRecord,
   type ScopeStatus,
+  type StatusFilter,
 } from '../store/board-store';
 
 const statusTheme: Record<
@@ -53,8 +55,19 @@ const statusTheme: Record<
   },
 };
 
+const minimapColors: Record<ScopeStatus, string> = {
+  '=TODO': '#71717a',
+  '=WAIT': '#818cf8',
+  '=ACT': '#fbbf24',
+  '=DONE': '#34d399',
+  '=BLK': '#fb7185',
+};
+
 type ScopeNodeData = {
   scope: ScopeRecord;
+  highlighted: boolean;
+  dimmed: boolean;
+  hovered: boolean;
   [key: string]: unknown;
 };
 
@@ -69,15 +82,42 @@ function isStaleBase(scope: ScopeRecord): boolean {
   );
 }
 
+function isQuarantine(scope: ScopeRecord): boolean {
+  return (
+    scope.phase.includes('quarantine') ||
+    scope.sub_reason.includes('quarantine') ||
+    (scope.status === '=BLK' &&
+      (scope.sub_reason === 'stale_lease' ||
+        scope.sub_reason === 'merge_conflict' ||
+        scope.phase === 'quarantine'))
+  );
+}
+
 function ScopeNode({ data, selected }: NodeProps<ScopeFlowNode>) {
   const scope = data.scope;
   const theme = statusTheme[scope.status];
   const stale = isStaleBase(scope);
+  const quarantine = isQuarantine(scope);
   return (
     <div
-      className={`w-[244px] rounded-lg border-2 bg-zinc-900/95 px-3 py-2.5 text-left shadow-xl transition-shadow ${theme.border} ${
+      onMouseEnter={() => {
+        useBoardStore.getState().setHoveredScopeId(scope.scope_id);
+      }}
+      onMouseLeave={() => {
+        const store = useBoardStore.getState();
+        if (store.hoveredScopeId === scope.scope_id) {
+          store.setHoveredScopeId(null);
+        }
+      }}
+      className={`w-[252px] rounded-lg border-2 bg-zinc-900/95 px-3 py-2.5 text-left shadow-xl transition-all duration-150 ${theme.border} ${
         selected ? 'ring-2 ring-sky-400/70' : ''
-      }`}
+      } ${
+        data.hovered
+          ? 'ring-2 ring-cyan-400/60 shadow-cyan-950/40'
+          : data.highlighted
+            ? 'shadow-cyan-950/30'
+            : ''
+      } ${data.dimmed ? 'opacity-25' : 'opacity-100'}`}
     >
       <Handle
         type="target"
@@ -97,8 +137,13 @@ function ScopeNode({ data, selected }: NodeProps<ScopeFlowNode>) {
           >
             {scope.scope_id}
           </div>
-          <div className="mt-0.5 truncate text-[10px] text-zinc-500">
-            {scope.cluster || 'unclustered'}
+          <div className="mt-0.5 flex items-center gap-2">
+            <span className="max-w-[120px] truncate rounded border border-zinc-700/80 bg-zinc-800/80 px-1.5 py-0.5 font-mono text-[9px] text-zinc-400">
+              {scope.cluster || 'unclustered'}
+            </span>
+            <span className="font-mono text-[9px] text-zinc-500">
+              RW {scope.paths_rw.length}
+            </span>
           </div>
         </div>
         <span
@@ -127,6 +172,11 @@ function ScopeNode({ data, selected }: NodeProps<ScopeFlowNode>) {
         {stale ? (
           <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wide text-amber-300">
             STALE BASE
+          </span>
+        ) : null}
+        {quarantine ? (
+          <span className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wide text-rose-300">
+            QUARANTINE
           </span>
         ) : null}
         {scope.exclusive_lock ? (
@@ -158,6 +208,7 @@ type PipelineNodeData = {
   count: number;
   borderClass: string;
   countClass: string;
+  statusFilter: StatusFilter;
   [key: string]: unknown;
 };
 
@@ -166,7 +217,7 @@ type PipelineFlowNode = Node<PipelineNodeData, 'pipeline'>;
 function PipelineNode({ data }: NodeProps<PipelineFlowNode>) {
   return (
     <div
-      className={`w-[204px] rounded-lg border-2 bg-zinc-900/95 px-4 py-3 shadow-xl ${data.borderClass}`}
+      className={`w-[204px] cursor-pointer rounded-lg border-2 bg-zinc-900/95 px-4 py-3 shadow-xl transition-colors hover:bg-zinc-900 ${data.borderClass}`}
     >
       <Handle
         type="target"
@@ -191,6 +242,9 @@ function PipelineNode({ data }: NodeProps<PipelineFlowNode>) {
           {data.count}
         </span>
         <span className="font-mono text-[10px] text-zinc-500">scopes</span>
+      </div>
+      <div className="mt-1 font-mono text-[9px] text-zinc-600">
+        click to filter {data.statusFilter}
       </div>
     </div>
   );
@@ -225,12 +279,45 @@ function computeDepths(scopes: ScopeRecord[]): Map<string, number> {
   return memo;
 }
 
+function computeLineage(
+  scopes: ScopeRecord[],
+  hoveredScopeId: string | null,
+): Set<string> | null {
+  if (!hoveredScopeId) return null;
+  const byId = new Map(scopes.map((scope) => [scope.scope_id, scope]));
+  if (!byId.has(hoveredScopeId)) return null;
+  const lineage = new Set<string>([hoveredScopeId]);
+  const visitUp = (scopeId: string): void => {
+    const scope = byId.get(scopeId);
+    if (!scope) return;
+    for (const dep of scope.depends_on) {
+      if (!byId.has(dep) || lineage.has(dep)) continue;
+      lineage.add(dep);
+      visitUp(dep);
+    }
+  };
+  const visitDown = (scopeId: string): void => {
+    for (const scope of scopes) {
+      if (!scope.depends_on.includes(scopeId) || lineage.has(scope.scope_id)) {
+        continue;
+      }
+      lineage.add(scope.scope_id);
+      visitDown(scope.scope_id);
+    }
+  };
+  visitUp(hoveredScopeId);
+  visitDown(hoveredScopeId);
+  return lineage;
+}
+
 function buildScopeGraph(
   scopes: ScopeRecord[],
   selectedScopeId: string | null,
+  hoveredScopeId: string | null,
 ): { nodes: Node[]; edges: Edge[] } {
   const byId = new Map(scopes.map((scope) => [scope.scope_id, scope]));
   const depths = computeDepths(scopes);
+  const lineage = computeLineage(scopes, hoveredScopeId);
   const columns = new Map<number, ScopeRecord[]>();
   for (const scope of scopes) {
     const depth = depths.get(scope.scope_id) ?? 0;
@@ -245,14 +332,20 @@ function buildScopeGraph(
     column
       .sort((left, right) => left.scope_id.localeCompare(right.scope_id))
       .forEach((scope, rowIndex) => {
+        const highlighted = lineage ? lineage.has(scope.scope_id) : false;
         nodes.push({
           id: scope.scope_id,
           type: 'scope',
           position: {
-            x: 48 + depth * 304,
-            y: 48 + rowIndex * 146,
+            x: 48 + depth * 312,
+            y: 48 + rowIndex * 156,
           },
-          data: { scope },
+          data: {
+            scope,
+            highlighted,
+            dimmed: lineage ? !highlighted : false,
+            hovered: scope.scope_id === hoveredScopeId,
+          },
           selected: scope.scope_id === selectedScopeId,
           draggable: false,
           connectable: false,
@@ -268,12 +361,32 @@ function buildScopeGraph(
       const key = `dep:${dep}->${scope.scope_id}`;
       if (edgeKeys.has(key)) continue;
       edgeKeys.add(key);
+      const sourceScope = byId.get(dep);
+      const active =
+        sourceScope?.status === '=ACT' || scope.status === '=ACT';
+      const highlighted = lineage
+        ? lineage.has(dep) && lineage.has(scope.scope_id)
+        : false;
+      const dimmed = lineage ? !highlighted : false;
+      const color = highlighted
+        ? '#22d3ee'
+        : active
+          ? '#fbbf24'
+          : '#52525b';
       edges.push({
         id: key,
         source: dep,
         target: scope.scope_id,
-        style: { stroke: '#52525b', strokeDasharray: '5 5' },
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#52525b' },
+        animated: active,
+        style: {
+          stroke: color,
+          strokeWidth: highlighted || active ? 2 : 1,
+          opacity: dimmed ? 0.16 : 1,
+          ...(active
+            ? { strokeDasharray: undefined }
+            : { strokeDasharray: '5 5' }),
+        },
+        markerEnd: { type: MarkerType.ArrowClosed, color },
       });
     }
     for (const blocker of scope.blocked_by) {
@@ -281,13 +394,24 @@ function buildScopeGraph(
       const key = `block:${blocker}->${scope.scope_id}`;
       if (edgeKeys.has(key)) continue;
       edgeKeys.add(key);
+      const highlighted = lineage
+        ? lineage.has(blocker) && lineage.has(scope.scope_id)
+        : false;
+      const dimmed = lineage ? !highlighted : false;
       edges.push({
         id: key,
         source: blocker,
         target: scope.scope_id,
         animated: true,
-        style: { stroke: '#fb7185', strokeDasharray: '4 4' },
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#fb7185' },
+        style: {
+          stroke: highlighted ? '#22d3ee' : '#fb7185',
+          strokeDasharray: '4 4',
+          opacity: dimmed ? 0.16 : 1,
+        },
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          color: highlighted ? '#22d3ee' : '#fb7185',
+        },
       });
     }
   }
@@ -314,6 +438,7 @@ function buildPipelineGraph(
     count: number;
     borderClass: string;
     countClass: string;
+    statusFilter: StatusFilter;
   }> = [
     {
       label: 'Preflight',
@@ -321,6 +446,7 @@ function buildPipelineGraph(
       count: scopes.length,
       borderClass: 'border-sky-500/60',
       countClass: 'text-sky-300',
+      statusFilter: 'ALL',
     },
     {
       label: 'Scheduler',
@@ -328,6 +454,7 @@ function buildPipelineGraph(
       count: counts['=TODO'],
       borderClass: 'border-violet-500/60',
       countClass: 'text-violet-300',
+      statusFilter: '=TODO',
     },
     {
       label: 'Worker Lane (bwrap)',
@@ -335,6 +462,7 @@ function buildPipelineGraph(
       count: counts['=ACT'],
       borderClass: 'border-amber-400/70',
       countClass: 'text-amber-300',
+      statusFilter: '=ACT',
     },
     {
       label: 'Host Gate',
@@ -342,6 +470,7 @@ function buildPipelineGraph(
       count: counts['=WAIT'],
       borderClass: 'border-indigo-500/60',
       countClass: 'text-indigo-300',
+      statusFilter: '=WAIT',
     },
     {
       label: 'Merge Queue (_integration)',
@@ -349,6 +478,7 @@ function buildPipelineGraph(
       count: counts['=BLK'],
       borderClass: 'border-rose-500/60',
       countClass: 'text-rose-300',
+      statusFilter: '=BLK',
     },
     {
       label: '=DONE',
@@ -356,6 +486,7 @@ function buildPipelineGraph(
       count: counts['=DONE'],
       borderClass: 'border-emerald-500/60',
       countClass: 'text-emerald-300',
+      statusFilter: '=DONE',
     },
   ];
 
@@ -396,6 +527,16 @@ export function ScopeCanvas() {
   const setSelectedScopeId = useBoardStore(
     (state) => state.setSelectedScopeId,
   );
+  const hoveredScopeId = useBoardStore((state) => state.hoveredScopeId);
+  const setHoveredScopeId = useBoardStore((state) => state.setHoveredScopeId);
+  const setViewMode = useBoardStore((state) => state.setViewMode);
+  const setStatusFilter = useBoardStore((state) => state.setStatusFilter);
+  const setCreateScopeOpen = useBoardStore(
+    (state) => state.setCreateScopeOpen,
+  );
+  const flowRef = useRef<{
+    fitView: (options?: Record<string, unknown>) => void;
+  } | null>(null);
 
   const scopes = useMemo(
     () =>
@@ -407,14 +548,38 @@ export function ScopeCanvas() {
 
   const graph = useMemo(() => {
     if (viewMode === 'pipeline') return buildPipelineGraph(scopes);
-    return buildScopeGraph(scopes, selectedScopeId);
-  }, [scopes, viewMode, selectedScopeId]);
+    return buildScopeGraph(scopes, selectedScopeId, hoveredScopeId);
+  }, [scopes, viewMode, selectedScopeId, hoveredScopeId]);
+
+  useEffect(() => {
+    if (viewMode !== 'scopes' || !selectedScopeId) return;
+    const instance = flowRef.current;
+    if (!instance) return;
+    const timer = setTimeout(() => {
+      try {
+        instance.fitView({
+          nodes: [{ id: selectedScopeId }],
+          padding: 0.6,
+          duration: 350,
+          maxZoom: 1.25,
+        });
+      } catch {
+        // node may not be mounted yet
+      }
+    }, 30);
+    return () => clearTimeout(timer);
+  }, [selectedScopeId, viewMode, scopes.length]);
 
   const handleNodeClick = (
     _event: ReactMouseEvent,
     node: Node,
   ): void => {
-    if (viewMode !== 'scopes') return;
+    if (viewMode === 'pipeline') {
+      const data = node.data as PipelineNodeData | undefined;
+      setViewMode('scopes');
+      if (data?.statusFilter) setStatusFilter(data.statusFilter);
+      return;
+    }
     setSelectedScopeId(node.id);
   };
 
@@ -426,6 +591,24 @@ export function ScopeCanvas() {
         edges={graph.edges}
         nodeTypes={nodeTypes}
         onNodeClick={handleNodeClick}
+        onNodeMouseEnter={(_event, node) => {
+          if (viewMode === 'scopes') setHoveredScopeId(node.id);
+        }}
+        onNodeMouseLeave={(_event, node) => {
+          if (
+            viewMode === 'scopes' &&
+            useBoardStore.getState().hoveredScopeId === node.id
+          ) {
+            setHoveredScopeId(null);
+          }
+        }}
+        onInit={(instance) => {
+          flowRef.current = {
+            fitView: (options) => {
+              instance.fitView(options as never);
+            },
+          };
+        }}
         fitView
         fitViewOptions={{ padding: 0.22 }}
         minZoom={0.25}
@@ -440,17 +623,41 @@ export function ScopeCanvas() {
           showInteractive={false}
           className="!border-zinc-800 !bg-zinc-900 !shadow-xl"
         />
+        <MiniMap
+          pannable
+          zoomable
+          maskColor="rgba(9, 9, 11, 0.72)"
+          nodeColor={(node) => {
+            if (node.type === 'scope') {
+              const data = node.data as ScopeNodeData | undefined;
+              return data?.scope
+                ? minimapColors[data.scope.status]
+                : '#71717a';
+            }
+            return '#52525b';
+          }}
+          nodeStrokeColor="#27272a"
+          className="!border !border-zinc-800 !bg-zinc-900"
+        />
       </ReactFlow>
 
       {viewMode === 'scopes' && scopes.length === 0 ? (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-          <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-900/70 px-5 py-4 text-center">
+          <div className="pointer-events-auto rounded-lg border border-dashed border-zinc-700 bg-zinc-900/90 px-5 py-4 text-center shadow-xl">
             <div className="font-mono text-xs uppercase tracking-widest text-zinc-400">
               No scopes on the board
             </div>
             <div className="mt-1 text-[11px] text-zinc-600">
-              Waiting for <span className="font-mono">board:event</span> stream
+              Create the first scope or wait for{' '}
+              <span className="font-mono">board:event</span>.
             </div>
+            <button
+              type="button"
+              onClick={() => setCreateScopeOpen(true)}
+              className="mt-3 rounded border border-emerald-500/50 bg-emerald-500/15 px-3 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25"
+            >
+              + Create First Scope
+            </button>
           </div>
         </div>
       ) : null}

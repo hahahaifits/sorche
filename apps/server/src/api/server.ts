@@ -505,7 +505,7 @@ export function createSOrcheApp(deps: SOrcheApiDeps): SOrcheApiHandle {
       false;
     return c.json({
       ok: true,
-      version: '0.18.0',
+      version: '0.19.0',
       parallelEnabled,
       activeLanes,
     });

@@ -690,3 +690,292 @@ describe('ws-client reconnect backoff', () => {
     }
   });
 });
+
+describe('board-store Stage 7A studio actions', () => {
+  beforeEach(() => {
+    resetStore();
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test('scope_deleted board event removes scope, clears selection, and advances seq', async () => {
+    installFetch(() => jsonResponse({ events: [], latestSeq: 2 }));
+    useBoardStore
+      .getState()
+      .applyInitialSnapshot(
+        [makeScope('scope-a', '=TODO'), makeScope('scope-b', '=DONE')],
+        1,
+      );
+    useBoardStore.getState().setSelectedScopeId('scope-a');
+    useBoardStore.getState().setHoveredScopeId('scope-a');
+
+    await useBoardStore
+      .getState()
+      .handleBoardEvent(makeEvent(2, 'scope-a', {}, 'scope_deleted'));
+
+    const state = useBoardStore.getState();
+    expect(state.scopesById['scope-a']).toBeUndefined();
+    expect(state.scopesById['scope-b']?.status).toBe('=DONE');
+    expect(state.selectedScopeId).toBeNull();
+    expect(state.hoveredScopeId).toBeNull();
+    expect(state.lastSeq).toBe(2);
+  });
+
+  test('workspace:changed clears stale board state and reloads workspace, snapshot, run status, and runs', async () => {
+    useBoardStore
+      .getState()
+      .applyInitialSnapshot([makeScope('scope-old', '=ACT')], 9);
+    useBoardStore.getState().setSelectedScopeId('scope-old');
+    useBoardStore.getState().handleTelemetryEvent({
+      id: 1,
+      run_id: 'run-old',
+      event_type: 'status',
+      payload: {},
+    });
+
+    const calls = installFetch((url) => {
+      if (url === '/api/workspace') {
+        return jsonResponse({
+          opened: true,
+          projectRoot: '/tmp/next-project',
+          layoutMode: 'default_v1.8',
+          providerIds: ['mock'],
+          preflight: { ok: true, issues: [] },
+          recentProjects: ['/tmp/next-project'],
+        });
+      }
+      if (url === '/api/board/scopes') {
+        return jsonResponse({
+          scopes: [makeScope('scope-new', '=TODO')],
+          latestSeq: 3,
+        });
+      }
+      if (url === '/api/runs/status') {
+        return jsonResponse({
+          status: 'idle',
+          activeRunId: null,
+          startedAt: null,
+          lastError: null,
+        });
+      }
+      if (url === '/api/runs') {
+        return jsonResponse({
+          runs: [
+            {
+              runId: 'run-new',
+              eventCount: 2,
+              totalCostUsd: 0.1,
+              passedGates: 1,
+              failedGates: 0,
+              firstAt: '2026-01-01T00:00:00.000Z',
+              lastAt: '2026-01-01T00:00:01.000Z',
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    await useBoardStore.getState().handleWorkspaceChanged();
+
+    const state = useBoardStore.getState();
+    expect(state.workspace?.opened).toBe(true);
+    expect(state.workspace?.projectRoot).toBe('/tmp/next-project');
+    expect(state.scopesById['scope-old']).toBeUndefined();
+    expect(state.scopesById['scope-new']?.status).toBe('=TODO');
+    expect(state.selectedScopeId).toBeNull();
+    expect(state.activityEvents).toEqual([]);
+    expect(state.lastSeq).toBe(3);
+    expect(state.initialized).toBe(true);
+    expect(state.runs.map((run) => run.runId)).toEqual(['run-new']);
+    expect(calls.map((call) => call.url)).toEqual(
+      expect.arrayContaining([
+        '/api/workspace',
+        '/api/board/scopes',
+        '/api/runs/status',
+        '/api/runs',
+      ]),
+    );
+  });
+
+  test('run:status updates live, terminal transition refreshes runs, and telemetry:event appends deduped', async () => {
+    const calls = installFetch((url) => {
+      if (url === '/api/runs') {
+        return jsonResponse({
+          runs: [
+            {
+              runId: 'run-1',
+              eventCount: 2,
+              totalCostUsd: 0.02,
+              passedGates: 1,
+              failedGates: 0,
+              firstAt: '2026-01-01T00:00:00.000Z',
+              lastAt: '2026-01-01T00:00:01.000Z',
+            },
+          ],
+        });
+      }
+      if (url === '/api/runs/run-1/events') {
+        return jsonResponse({
+          runId: 'run-1',
+          events: [
+            {
+              id: 7,
+              seq: 7,
+              run_id: 'run-1',
+              scope_id: 'scope-a',
+              node_id: 'executor',
+              event_type: 'usage',
+              payload: { prompt_tokens: 10 },
+              prompt_tokens: 10,
+              cached_tokens: 5,
+              completion_tokens: 2,
+              estimated_cost_usd: 0.01,
+              created_at: '2026-01-01T00:00:00.000Z',
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    await useBoardStore.getState().handleRunStatus({
+      type: 'run:status',
+      status: 'running',
+      activeRunId: 'run-1',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      lastError: null,
+    });
+    expect(useBoardStore.getState().runStatus.status).toBe('running');
+    expect(useBoardStore.getState().runStatus.activeRunId).toBe('run-1');
+
+    const liveEvent = {
+      id: 7,
+      seq: 7,
+      run_id: 'run-1',
+      scope_id: 'scope-a',
+      node_id: 'executor',
+      event_type: 'usage',
+      payload: { prompt_tokens: 10 },
+      prompt_tokens: 10,
+      cached_tokens: 5,
+      completion_tokens: 2,
+      estimated_cost_usd: 0.01,
+      created_at: '2026-01-01T00:00:00.000Z',
+    };
+    useBoardStore.getState().handleTelemetryEvent(liveEvent);
+    useBoardStore.getState().handleTelemetryEvent(liveEvent);
+    useBoardStore.getState().handleTelemetryEvent({
+      ...liveEvent,
+      id: 8,
+      seq: 8,
+      event_type: 'gate',
+      payload: { passed: true },
+      estimated_cost_usd: 0.01,
+    });
+    expect(useBoardStore.getState().activityEvents.map((e) => e.id)).toEqual([
+      7, 8,
+    ]);
+    expect(useBoardStore.getState().activeRunId).toBe('run-1');
+
+    await useBoardStore.getState().handleRunStatus({
+      type: 'run:status',
+      status: 'completed',
+      activeRunId: null,
+      startedAt: '2026-01-01T00:00:00.000Z',
+      lastResult: { ok: true, status: 'completed' },
+      lastError: null,
+    });
+
+    const state = useBoardStore.getState();
+    expect(state.runStatus.status).toBe('completed');
+    expect(state.runs.map((run) => run.runId)).toEqual(['run-1']);
+    expect(state.activityEvents.map((event) => event.id)).toEqual([7, 8]);
+    expect(calls.map((call) => call.url)).toEqual(
+      expect.arrayContaining(['/api/runs', '/api/runs/run-1/events']),
+    );
+  });
+
+  test('createScope and deleteScope update state and surface server errors', async () => {
+    useBoardStore
+      .getState()
+      .applyInitialSnapshot([makeScope('scope-a', '=TODO')], 1);
+    const calls = installFetch((url, init) => {
+      if (url === '/api/board/scopes' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as {
+          scope_id: string;
+          paths_rw: string[];
+        };
+        expect(body.scope_id).toBe('scope-new');
+        expect(body.paths_rw).toEqual(['src/new.ts']);
+        return jsonResponse(
+          {
+            ok: true,
+            scope: makeScope('scope-new', '=TODO', {
+              paths_rw: ['src/new.ts'],
+            }),
+            seq: 2,
+          },
+          201,
+        );
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    await useBoardStore.getState().createScope({
+      scope_id: 'scope-new',
+      paths_rw: ['src/new.ts'],
+    });
+    expect(useBoardStore.getState().scopesById['scope-new']?.paths_rw).toEqual(
+      ['src/new.ts'],
+    );
+    expect(useBoardStore.getState().pendingActions).toBe(0);
+    expect(useBoardStore.getState().lastError).toBeNull();
+    expect(calls[0]?.url).toBe('/api/board/scopes');
+
+    installFetch(() =>
+      jsonResponse(
+        {
+          error: 'Active scope cannot be overwritten',
+          reason: 'active_scope',
+        },
+        409,
+      ),
+    );
+    await expect(
+      useBoardStore.getState().createScope({
+        scope_id: 'scope-active',
+        paths_rw: ['src/a.ts'],
+      }),
+    ).rejects.toThrow(/409/);
+    expect(useBoardStore.getState().lastError).toContain('409');
+    expect(useBoardStore.getState().lastError).toContain('active_scope');
+    expect(useBoardStore.getState().scopesById['scope-active']).toBeUndefined();
+
+    installFetch((url, init) => {
+      expect(url).toBe('/api/board/scopes/scope-new');
+      expect(init?.method).toBe('DELETE');
+      return jsonResponse({ ok: true, scopeId: 'scope-new', seq: 3 });
+    });
+    useBoardStore.getState().setSelectedScopeId('scope-new');
+    await useBoardStore.getState().deleteScope('scope-new');
+    expect(useBoardStore.getState().scopesById['scope-new']).toBeUndefined();
+    expect(useBoardStore.getState().selectedScopeId).toBeNull();
+    expect(useBoardStore.getState().pendingActions).toBe(0);
+    expect(useBoardStore.getState().lastError).toBeNull();
+
+    installFetch(() =>
+      jsonResponse(
+        { error: 'Active scope cannot be deleted', reason: 'active_scope' },
+        409,
+      ),
+    );
+    await expect(
+      useBoardStore.getState().deleteScope('scope-active'),
+    ).rejects.toThrow(/409/);
+    expect(useBoardStore.getState().lastError).toContain('active_scope');
+    expect(useBoardStore.getState().pendingActions).toBe(0);
+  });
+});
